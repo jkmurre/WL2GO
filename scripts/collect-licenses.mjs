@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Gathers the license text of everything WL2GO ships into resources/licenses/.
 //
-// The packaged app redistributes four native programs, the Go modules compiled
+// The packaged app redistributes five native programs, the Go modules compiled
 // into Pat, the npm packages in app.asar or bundled into the renderer, and
 // Electron itself. MIT and BSD require their notices to travel with binaries;
 // GPLv2 (rigctld) and LGPL (libhamlib, libusb) require their license texts too.
@@ -11,7 +11,7 @@
 // exactly what is in this build. Any component whose license cannot be found
 // fails the script: a silent gap here is a compliance gap in the release.
 //
-// Usage (run after build:pat, build:ardopcf and build:rigctld):
+// Usage (run after build:pat, build:ardopcf, build:rigctld and build:xara):
 //   node scripts/collect-licenses.mjs
 
 import { execFileSync } from "node:child_process";
@@ -76,6 +76,47 @@ add("Hamlib (rigctld, libhamlib)", hamlibDir.replace("hamlib-", ""), "GPL-2.0-or
 add("libusb (statically linked into libhamlib)", libusbDir.replace("libusb-", ""), "LGPL-2.1-or-later", [
   path.join(BUILD, libusbDir, "COPYING"),
 ]);
+
+// ---------------------------------------------------- XARA and its Rust crates
+
+// xara statically links its crates, so each one's notice travels with it.
+// The crate list comes from the same pinned toolchain and lockfile that built
+// the binary, so it names exactly what is compiled in.
+const xaraVersion = readTrimmed(path.join(ROOT, "vendor", "xara", "XARA_VERSION"));
+const rustToolchain = readTrimmed(path.join(ROOT, "vendor", "xara", "RUST_TOOLCHAIN"));
+const XARA_BUILD = path.join(BUILD, "xara");
+add("XARA (xara-streisand)", xaraVersion, "MIT", [path.join(XARA_BUILD, "LICENSE")]);
+
+const rustTarget = `${process.arch === "arm64" ? "aarch64" : "x86_64"}-apple-darwin`;
+const cargoEnv = { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
+const crateLines = execFileSync(
+  "rustup",
+  ["run", rustToolchain, "cargo", "tree", "-p", "xara", "-e", "normal", "--target", rustTarget,
+    "--prefix", "none", "--format", "{p}|{l}", "--locked", "--offline"],
+  { cwd: XARA_BUILD, encoding: "utf8", env: cargoEnv },
+);
+const cargoHome = process.env.CARGO_HOME ?? path.join(process.env.HOME ?? "", ".cargo");
+const registrySrc = path.join(cargoHome, "registry", "src");
+const registries = existsSync(registrySrc) ? readdirSync(registrySrc).map((d) => path.join(registrySrc, d)) : [];
+const crateSeen = new Set();
+for (const line of crateLines.split("\n")) {
+  const [pkg, license] = line.split("|");
+  if (!pkg || pkg.includes("(")) continue; // workspace crates: covered by XARA's own LICENSE
+  if (crateSeen.has(pkg)) continue;
+  crateSeen.add(pkg);
+  const [name, v] = pkg.trim().split(" ");
+  const version = v.replace(/^v/, "");
+  const files = registries.flatMap((r) => licenseFilesInCrate(path.join(r, `${name}-${version}`)));
+  add(`Rust: ${name}`, version, license?.trim() || "see text", files);
+}
+
+/** A crate's license texts: LICENSE, COPYING, and the dual-licence LICENSE-MIT / LICENSE-APACHE style. */
+function licenseFilesInCrate(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => /^(LICEN[CS]E|COPYING|UNLICENSE)([-.].*)?$/i.test(f))
+    .map((f) => path.join(dir, f));
+}
 
 // ------------------------------------------------------- Go modules inside Pat
 

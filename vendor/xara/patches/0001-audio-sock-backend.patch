@@ -1,0 +1,419 @@
+From: WL2GO
+Subject: Add --audio sock: audio over a Unix-domain socket to a host application
+
+WL2GO routes modem audio itself rather than through the OS audio system, so a
+loopback or simulated-channel test needs no virtual audio driver (BlackHole or
+similar) and nothing else installed. This backend connects to a Unix-domain
+socket owned by the host and exchanges raw s16le mono at 48 kHz.
+
+The host is the sample clock: for every 480-sample capture block it sends,
+xara answers with exactly one 480-sample playback block from its transmit
+queue, padded with silence. The socket therefore behaves like a duplex sound
+card with one clock for both directions, and xara's transmit queue (and the
+ratematch timing model built on it) is unchanged.
+
+Safety: the socket is a virtual link, never a transmitter. It refuses --radio,
+so a session over it cannot key a radio.
+
+Usage: --audio sock --capture /path/to.sock --playback /path/to.sock
+
+---
+diff --git a/crates/xara/src/audio/mod.rs b/crates/xara/src/audio/mod.rs
+index 18e90da..8d2688f 100644
+--- a/crates/xara/src/audio/mod.rs
++++ b/crates/xara/src/audio/mod.rs
+@@ -2,6 +2,8 @@
+ 
+ #[cfg(target_os = "android")]
+ pub mod aaudio;
++#[cfg(all(unix, not(target_os = "android")))]
++pub mod sock;
+ #[cfg(alsa)]
+ pub mod alsa;
+ #[cfg(coreaudio)]
+@@ -179,6 +181,7 @@ pub enum Backend {
+     Trusdx,
+     Winmm,
+     Aaudio,
++    Sock,
+ }
+ 
+ impl Default for Backend {
+@@ -264,6 +267,7 @@ impl std::str::FromStr for Backend {
+             "trusdx" => Self::Trusdx,
+             "winmm" => Self::Winmm,
+             "aaudio" => Self::Aaudio,
++            "sock" => Self::Sock,
+             _ => {
+                 let built: Vec<_> = Self::ALL.into_iter().filter(|b| b.built()).map(Self::name).collect();
+                 return Err(format!("--audio {s:?}: expected {}", crate::cli::either(&built)));
+@@ -274,7 +278,8 @@ impl std::str::FromStr for Backend {
+ }
+ 
+ impl Backend {
+-    const ALL: [Self; 6] = [Self::Pulse, Self::Alsa, Self::CoreAudio, Self::Trusdx, Self::Winmm, Self::Aaudio];
++    const ALL: [Self; 7] =
++        [Self::Pulse, Self::Alsa, Self::CoreAudio, Self::Trusdx, Self::Winmm, Self::Aaudio, Self::Sock];
+ 
+     pub fn built(self) -> bool {
+         match self {
+@@ -284,6 +289,7 @@ impl Backend {
+             Self::Trusdx => cfg!(feature = "trusdx"),
+             Self::Winmm => cfg!(windows),
+             Self::Aaudio => cfg!(target_os = "android"),
++            Self::Sock => cfg!(all(unix, not(target_os = "android"))),
+         }
+     }
+ 
+@@ -295,6 +301,7 @@ impl Backend {
+             Self::Trusdx => "trusdx",
+             Self::Winmm => "winmm",
+             Self::Aaudio => "aaudio",
++            Self::Sock => "sock",
+         }
+     }
+ }
+@@ -304,6 +311,8 @@ fn unbuilt_why(b: Backend) -> String {
+         "winmm is only available on Windows".into()
+     } else if b == Backend::Aaudio {
+         "aaudio is only available on Android".into()
++    } else if b == Backend::Sock {
++        "sock is only available on Unix".into()
+     } else if cfg!(target_os = "android") {
+         format!("{} is not available on Android; use aaudio", b.name())
+     } else if cfg!(windows) {
+@@ -353,6 +362,13 @@ pub fn open(
+         }
+         #[cfg(target_os = "android")]
+         Backend::Aaudio => Ok(Box::new(aaudio::AaudioIo::open(capture, playback, radio, tx)?)),
++        #[cfg(all(unix, not(target_os = "android")))]
++        Backend::Sock if ch != Channel::Both => Err(io::Error::other("--channel does not apply to --audio sock (mono)")),
++        #[cfg(all(unix, not(target_os = "android")))]
++        Backend::Sock => {
++            sock::check(playback, radio)?;
++            Ok(Box::new(sock::SockIo::open(capture, playback, tx)?))
++        }
+         _ => Err(unbuilt(b)),
+     }
+ }
+@@ -372,6 +388,8 @@ pub fn check_playback(b: Backend, playback: &str, radio: bool) -> io::Result<()>
+         Backend::Winmm => winmm::check(playback, radio),
+         #[cfg(target_os = "android")]
+         Backend::Aaudio => aaudio::check_playback(playback, radio),
++        #[cfg(all(unix, not(target_os = "android")))]
++        Backend::Sock => sock::check(playback, radio),
+         _ => Err(unbuilt(b)),
+     }
+ }
+@@ -390,6 +408,8 @@ pub fn list(b: Backend) -> io::Result<(DeviceList, DeviceList)> {
+         Backend::Winmm => winmm::list(),
+         #[cfg(target_os = "android")]
+         Backend::Aaudio => aaudio::list(),
++        #[cfg(all(unix, not(target_os = "android")))]
++        Backend::Sock => sock::list(),
+         _ => Err(unbuilt(b)),
+     }
+ }
+@@ -408,6 +428,8 @@ pub fn open_capture(b: Backend, capture: &str) -> io::Result<Box<dyn Audio>> {
+         Backend::Winmm => Ok(Box::new(winmm::WinmmIo::open_capture(capture)?)),
+         #[cfg(target_os = "android")]
+         Backend::Aaudio => Ok(Box::new(aaudio::AaudioIo::open_capture(capture)?)),
++        #[cfg(all(unix, not(target_os = "android")))]
++        Backend::Sock => Ok(Box::new(sock::SockIo::open_capture(capture)?)),
+         _ => Err(unbuilt(b)),
+     }
+ }
+diff --git a/crates/xara/src/audio/sock.rs b/crates/xara/src/audio/sock.rs
+new file mode 100644
+index 0000000..9efad06
+--- /dev/null
++++ b/crates/xara/src/audio/sock.rs
+@@ -0,0 +1,288 @@
++//! `--audio sock`: audio over a Unix-domain socket to a host application (such as WL2GO) instead of a sound
++//! card. The host owns the socket and the sample clock; nothing goes through the OS audio system.
++//!
++//! Wire format: raw s16le mono at [`RATE`]. The host sends capture in blocks of [`BLOCK`] samples. For every
++//! capture block it receives, xara answers with exactly one playback block of the same length, taken from its
++//! transmit queue and padded with silence. That makes the socket behave like a duplex sound card whose two
++//! directions share one clock, so the transmit queue (and its timing model) stays on this side.
++//!
++//! The socket is a virtual link, never a transmitter: it refuses `--radio`.
++
++use std::collections::VecDeque;
++use std::io::{self, Read, Write};
++use std::os::unix::net::UnixStream;
++use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
++use std::thread;
++use std::time::Instant;
++
++use super::ratematch::{Queue, TxBuffer};
++use super::{Audio, BLOCK, DeviceList, IO_TIMEOUT, Path, RATE, capture_only, remaining};
++
++/// Capture kept waiting for `read` before the oldest is dropped: one second.
++const RX_LIMIT: usize = RATE as usize;
++const BLOCK_BYTES: usize = BLOCK * 2;
++
++#[derive(Default)]
++struct State {
++    rx: VecDeque<i16>,
++    tx: VecDeque<i16>,
++    overruns: u64,
++    underruns: u64,
++    reading: bool,
++    writing: bool,
++    gone: Option<String>,
++}
++
++#[derive(Default)]
++struct Shared {
++    state: Mutex<State>,
++    moved: Condvar,
++}
++
++fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
++    m.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++impl Shared {
++    fn wait<'a>(&self, st: MutexGuard<'a, State>, until: Instant, what: &str) -> io::Result<MutexGuard<'a, State>> {
++        let left = remaining(until, what)?;
++        Ok(self.moved.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0)
++    }
++
++    /// One clock tick: take a capture block in, hand the matching playback block back.
++    fn tick(&self, capture: &[i16], out: &mut [i16], playing: bool) {
++        let mut st = lock(&self.state);
++        st.rx.extend(capture);
++        let over = st.rx.len().saturating_sub(RX_LIMIT);
++        if over > 0 {
++            st.rx.drain(..over);
++            st.overruns += u64::from(st.reading);
++        }
++        out.fill(0);
++        if playing {
++            let n = st.tx.len().min(out.len());
++            for (o, s) in out.iter_mut().zip(st.tx.drain(..n)) {
++                *o = s;
++            }
++            if n < out.len() && st.writing && n > 0 {
++                st.underruns += 1;
++            }
++        }
++        drop(st);
++        self.moved.notify_all();
++    }
++
++    fn fail(&self, why: String) {
++        lock(&self.state).gone.get_or_insert(why);
++        self.moved.notify_all();
++    }
++}
++
++pub struct SockIo {
++    shared: Arc<Shared>,
++    /// Transmit queue limit, or None when opened capture-only.
++    tx_cap: Option<usize>,
++}
++
++fn connect(path: &str) -> io::Result<UnixStream> {
++    if path.is_empty() {
++        return Err(io::Error::other("--audio sock needs --capture set to the socket path"));
++    }
++    UnixStream::connect(path).map_err(|e| io::Error::new(e.kind(), format!("audio socket {path:?}: {e}")))
++}
++
++fn pump(mut s: UnixStream, shared: Arc<Shared>, playing: bool, path: String) {
++    let (mut inb, mut outb) = ([0u8; BLOCK_BYTES], [0u8; BLOCK_BYTES]);
++    let (mut cap, mut play) = ([0i16; BLOCK], [0i16; BLOCK]);
++    loop {
++        if let Err(e) = s.read_exact(&mut inb) {
++            return shared.fail(format!("audio socket {path:?}: {e}"));
++        }
++        for (v, b) in cap.iter_mut().zip(inb.chunks_exact(2)) {
++            *v = i16::from_le_bytes([b[0], b[1]]);
++        }
++        shared.tick(&cap, &mut play, playing);
++        for (b, v) in outb.chunks_exact_mut(2).zip(play) {
++            b.copy_from_slice(&v.to_le_bytes());
++        }
++        if let Err(e) = s.write_all(&outb) {
++            return shared.fail(format!("audio socket {path:?}: {e}"));
++        }
++    }
++}
++
++impl SockIo {
++    pub fn open(capture: &str, playback: &str, tx: TxBuffer) -> io::Result<Self> {
++        if !playback.is_empty() && playback != capture {
++            return Err(io::Error::other("--audio sock: --capture and --playback must name the same socket"));
++        }
++        Self::start(capture, Some(tx.capacity()))
++    }
++
++    pub fn open_capture(capture: &str) -> io::Result<Self> {
++        Self::start(capture, None)
++    }
++
++    fn start(path: &str, tx_cap: Option<usize>) -> io::Result<Self> {
++        let s = connect(path)?;
++        let shared = Arc::new(Shared::default());
++        let (sh, p) = (shared.clone(), path.to_owned());
++        thread::Builder::new().name("audio-sock".into()).spawn(move || pump(s, sh, tx_cap.is_some(), p))?;
++        info!("sock audio: {path:?}");
++        Ok(Self { shared, tx_cap })
++    }
++
++    fn check(&self, st: &State) -> io::Result<()> {
++        match &st.gone {
++            Some(why) => Err(io::Error::new(io::ErrorKind::BrokenPipe, why.clone())),
++            None => Ok(()),
++        }
++    }
++}
++
++impl Audio for SockIo {
++    fn read(&mut self, x: &mut [i16]) -> io::Result<()> {
++        let (n, until) = (x.len(), Instant::now() + IO_TIMEOUT);
++        let mut st = lock(&self.shared.state);
++        st.reading = true;
++        while st.rx.len() < n {
++            self.check(&st)?;
++            st = self.shared.wait(st, until, "capture (no audio from the socket)")?;
++        }
++        for (v, s) in x.iter_mut().zip(st.rx.drain(..n)) {
++            *v = s;
++        }
++        Ok(())
++    }
++
++    fn write(&mut self, x: &[i16]) -> io::Result<()> {
++        let Some(cap) = self.tx_cap else { return Err(capture_only()) };
++        let until = Instant::now() + IO_TIMEOUT;
++        let mut st = lock(&self.shared.state);
++        while st.tx.len() + x.len() > cap {
++            self.check(&st)?;
++            st = self.shared.wait(st, until, "playback (socket not draining)")?;
++        }
++        self.check(&st)?;
++        st.tx.extend(x);
++        st.writing = true;
++        Ok(())
++    }
++
++    fn queued(&mut self) -> io::Result<Option<Queue>> {
++        if self.tx_cap.is_none() {
++            return Err(capture_only());
++        }
++        let st = lock(&self.shared.state);
++        self.check(&st)?;
++        Ok(Some(Queue { frames: st.tx.len(), floor: 0, underruns: st.underruns }))
++    }
++
++    fn backlog(&mut self) -> io::Result<Option<usize>> {
++        Ok(Some(lock(&self.shared.state).rx.len()))
++    }
++
++    fn path(&mut self) -> io::Result<Path> {
++        Ok(Path { capture: Some(0), out: 0, queue: true, ..Path::default() })
++    }
++}
++
++pub fn check(playback: &str, radio: bool) -> io::Result<()> {
++    if radio {
++        return Err(io::Error::other(
++            "--audio sock is a virtual link to a host application, not a radio: it cannot be used with --radio",
++        ));
++    }
++    if playback.is_empty() {
++        return Err(io::Error::other("--audio sock needs --playback set to the socket path"));
++    }
++    Ok(())
++}
++
++pub fn list() -> io::Result<(DeviceList, DeviceList)> {
++    Ok((Vec::new(), Vec::new()))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::net::UnixListener;
++
++    fn host() -> (UnixListener, String, tempdir::Dir) {
++        let d = tempdir::Dir::new();
++        let p = d.0.join("a.sock").to_string_lossy().into_owned();
++        (UnixListener::bind(&p).unwrap(), p, d)
++    }
++
++    mod tempdir {
++        pub struct Dir(pub std::path::PathBuf);
++        impl Dir {
++            pub fn new() -> Self {
++                let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++                let p = std::env::temp_dir().join(format!("xara-sock-{}-{n}", std::process::id()));
++                std::fs::create_dir_all(&p).unwrap();
++                Self(p)
++            }
++        }
++        impl Drop for Dir {
++            fn drop(&mut self) {
++                let _ = std::fs::remove_dir_all(&self.0);
++            }
++        }
++    }
++
++    fn send(s: &mut UnixStream, v: &[i16]) {
++        let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
++        s.write_all(&b).unwrap();
++    }
++
++    fn recv(s: &mut UnixStream) -> Vec<i16> {
++        let mut b = [0u8; BLOCK_BYTES];
++        s.read_exact(&mut b).unwrap();
++        b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
++    }
++
++    #[test]
++    fn refuses_radio_and_mismatched_paths() {
++        assert!(check("/x.sock", true).is_err_and(|e| e.to_string().contains("--radio")));
++        assert!(check("/x.sock", false).is_ok());
++        assert!(SockIo::open("/a.sock", "/b.sock", TxBuffer::default()).is_err());
++    }
++
++    #[test]
++    fn each_capture_block_returns_one_playback_block() {
++        let (l, p, _d) = host();
++        let mut io = SockIo::open(&p, &p, TxBuffer::default()).unwrap();
++        let (mut s, _) = l.accept().unwrap();
++
++        // Nothing queued: the host hears silence, xara hears the capture.
++        let cap: Vec<i16> = (0..BLOCK as i16).collect();
++        send(&mut s, &cap);
++        assert_eq!(recv(&mut s), vec![0; BLOCK]);
++        let mut got = vec![0; BLOCK];
++        io.read(&mut got).unwrap();
++        assert_eq!(got, cap);
++
++        // A block and a half queued: one full block, then the rest padded with silence.
++        let tx: Vec<i16> = (1..=(BLOCK + BLOCK / 2) as i16).collect();
++        io.write(&tx).unwrap();
++        assert_eq!(io.queued().unwrap().unwrap().frames, tx.len());
++        send(&mut s, &[0; BLOCK]);
++        assert_eq!(recv(&mut s), tx[..BLOCK]);
++        send(&mut s, &[0; BLOCK]);
++        let tail = recv(&mut s);
++        assert_eq!(tail[..BLOCK / 2], tx[BLOCK..]);
++        assert!(tail[BLOCK / 2..].iter().all(|&v| v == 0));
++        assert_eq!(io.queued().unwrap().unwrap().frames, 0);
++    }
++
++    #[test]
++    fn a_closed_host_is_an_error_not_a_hang() {
++        let (l, p, _d) = host();
++        let mut io = SockIo::open(&p, &p, TxBuffer::default()).unwrap();
++        drop(l.accept().unwrap());
++        drop(l);
++        let mut x = vec![0; BLOCK];
++        assert!(io.read(&mut x).is_err());
++    }
++}

@@ -27,6 +27,7 @@
     "build:pat": "bash scripts/build-pat.sh",
     "build:ardopcf": "bash scripts/build-ardopcf.sh",
     "build:rigctld": "bash scripts/build-rigctld.sh",
+    "build:xara": "bash scripts/build-xara.sh",
     "find-menu-address": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/find-civ-menu-address.mjs",
     "decode-rx-wav": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/decode-rx-wav.mjs",
     "pack:mac": "electron-vite build && bash scripts/pack-mac.sh",
