@@ -396,7 +396,7 @@ export type SessionStage =
   | "failed";
 
 /** Which way a session went out. Decides which stages can be entered. */
-export type SessionTransport = "telnet" | "ardop";
+export type SessionTransport = "telnet" | "ardop" | "varahf";
 
 /** What the UI needs to show about the current or last session. */
 export interface ConnectionState {

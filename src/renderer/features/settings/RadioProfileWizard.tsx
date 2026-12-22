@@ -21,7 +21,15 @@ import { describeProfileInput } from "../../../shared/profileSummary.ts";
 import { useDeviceLists } from "../../hooks/useDeviceLists.ts";
 import { useAudioTest } from "../../hooks/useAudioTest.ts";
 import { AudioDevicePicker, RescanBar, SerialPortPicker } from "./DevicePickers.tsx";
-import { BusyDetField, DriveLevelField, LanFields, PttFields, RigControlFields } from "./ProfileFieldGroups.tsx";
+import {
+  BusyDetField,
+  DriveLevelField,
+  LanFields,
+  ModemFields,
+  PttFields,
+  RigControlFields,
+  VaraDriveLevelField,
+} from "./ProfileFieldGroups.tsx";
 
 export interface RadioProfileWizardProps {
   /** Saves the profile. Resolving false leaves the wizard open on its last step. */
@@ -165,6 +173,8 @@ export function RadioProfileWizard({
             <div className="field__help">Whatever helps you recognise this setup.</div>
           </div>
 
+          <ModemFields draft={draft} update={update} />
+
           <fieldset className="field">
             <legend className="field__label">How is the radio connected?</legend>
             <div className="field__radios">
@@ -249,8 +259,14 @@ export function RadioProfileWizard({
               here, which is the only chance to put the drive level in front of
               someone before their first transmission -- migration leaves
               existing profiles at full scale and cannot ask. */}
-          <DriveLevelField draft={draft} update={update} />
-          <BusyDetField draft={draft} update={update} />
+          {draft.mode === "vara-hf" ? (
+            <VaraDriveLevelField draft={draft} update={update} />
+          ) : (
+            <>
+              <DriveLevelField draft={draft} update={update} />
+              <BusyDetField draft={draft} update={update} />
+            </>
+          )}
           <div className="settings__actions">
             <button
               type="button"
@@ -291,12 +307,15 @@ export function RadioProfileWizard({
             </label>
           ) : null}
 
-          <div className="settings__actions">
-            <button type="button" className="btn btn--small" onClick={() => setShowAdvanced((v) => !v)}>
-              {showAdvanced ? "Hide advanced" : "Advanced"}
-            </button>
-          </div>
-          {showAdvanced ? (
+          {/* The only advanced setting is ARDOP's host port; VARA's is fixed. */}
+          {draft.mode === "ardop" ? (
+            <div className="settings__actions">
+              <button type="button" className="btn btn--small" onClick={() => setShowAdvanced((v) => !v)}>
+                {showAdvanced ? "Hide advanced" : "Advanced"}
+              </button>
+            </div>
+          ) : null}
+          {showAdvanced && draft.mode === "ardop" ? (
             <div className="field">
               <label className="field__label" htmlFor="wiz-host-port">
                 ARDOP host port

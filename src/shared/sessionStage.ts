@@ -6,7 +6,12 @@
 // would have made that three. The rules live here and the components render
 // what they decide.
 
-import type { CheckStatus, ConnectionState, SessionStage } from "./ipcContract.ts";
+import type { CheckStatus, ConnectionState, SessionStage, SessionTransport } from "./ipcContract.ts";
+
+/** Whether a session went out over the radio (through a modem) rather than the internet. */
+export function isRadioTransport(transport: SessionTransport | undefined): boolean {
+  return transport === "ardop" || transport === "varahf";
+}
 
 /** A steady dot, as opposed to CheckStatus's four; matches the renderer's DotStatus. */
 export type StageTone = CheckStatus | "idle";
@@ -97,7 +102,7 @@ export function describeStage(state: ConnectionState | null): { tone: StageTone;
     return { tone: "pending", label: `${what} ${progress.subject || progress.mid} — ${percent}%` };
   }
 
-  const overRadio = state.transport === "ardop";
+  const overRadio = isRadioTransport(state.transport);
 
   switch (state.stage) {
     case "idle":

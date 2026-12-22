@@ -20,7 +20,7 @@ import { DirectCallDialog } from "../features/connection/DirectCallDialog.tsx";
 import { useMailbox, type MailListRow, type MailSelection } from "../hooks/useMailbox.ts";
 import { useFolders } from "../hooks/useFolders.ts";
 import { ipcMessage } from "../hooks/useConfig.ts";
-import { isSessionBusy } from "../../shared/sessionStage.ts";
+import { isRadioTransport, isSessionBusy } from "../../shared/sessionStage.ts";
 import { useDrafts } from "../hooks/useDrafts.ts";
 import { INLINE_COMPOSE_TITLES, useCompose } from "../hooks/useCompose.ts";
 import { ComposeForm } from "../features/compose/ComposeForm.tsx";
@@ -110,7 +110,7 @@ export function App() {
   // Only for sessions that actually used the radio: a Telnet failure has
   // nothing to do with the modem and offering to reset it would mislead.
   const radioFailure =
-    connection.state?.stage === "failed" && connection.state.transport === "ardop"
+    connection.state?.stage === "failed" && isRadioTransport(connection.state.transport)
       ? connection.state.error
       : null;
   const activeProfile = config?.profiles.find((p) => p.id === config.activeProfileId) ?? null;
@@ -366,6 +366,7 @@ export function App() {
         <>
           {stationsOpen ? (
             <StationBrowser
+              mode={activeProfile?.mode ?? "ardop"}
               warnings={radio.readiness?.warnings ?? []}
               tunesRadio={activeProfile?.hamlib != null}
               radioOnly={radioOnly}
@@ -387,6 +388,8 @@ export function App() {
           ) : null}
           {directCallOpen ? (
             <DirectCallDialog
+              mode={activeProfile?.mode ?? "ardop"}
+              defaultVaraBandwidth={activeProfile?.vara.bandwidth ?? 2300}
               tunesRadio={activeProfile?.hamlib != null}
               myCallsign={config?.station.callsign ?? ""}
               radioOnly={radioOnly}

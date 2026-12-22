@@ -14,7 +14,7 @@ import type {
   SessionStage,
   SessionTransport,
 } from "../../shared/ipcContract.ts";
-import { canAdvanceTo, stageFromLogLine } from "../../shared/sessionStage.ts";
+import { canAdvanceTo, isRadioTransport, stageFromLogLine } from "../../shared/sessionStage.ts";
 
 /** The alias Pat expands into the CMS telnet URL, substituting {mycall}. */
 export const TELNET_ALIAS = "telnet";
@@ -59,7 +59,7 @@ export interface ConnectFailureContext {
    * How the session was dialled. Telnet failures and RF failures share Pat's
    * one error string but almost never share a cause.
    */
-  transport?: "telnet" | "ardop";
+  transport?: SessionTransport;
   /**
    * Whether OUR modem was up when the dial started.
    *
@@ -96,7 +96,7 @@ export function describeConnectFailure(error: unknown, context: ConnectFailureCo
     return "The session was disconnected before the mail exchange completed.";
   }
 
-  if (context.transport === "ardop") {
+  if (isRadioTransport(context.transport)) {
     const overRadio = describeRadioFailure(raw, context);
     if (overRadio) return overRadio;
   }
@@ -131,7 +131,9 @@ function describeRadioFailure(raw: string, context: ConnectFailureContext): stri
   }
 
   // Pat could not reach the TNC. Its own wording, from app/connect.go:285.
-  if (/ARDOP TNC initialization failed|connection refused/i.test(raw)) {
+  // Pat could not reach the TNC. Its own wordings: app/connect.go:285 for
+  // ARDOP, initVARA's "vara initialization failed" for VARA.
+  if (/ARDOP TNC initialization failed|vara initialization failed|connection refused/i.test(raw)) {
     return (
       "The protocol engine could not reach the modem. The modem is running, so this is usually a " +
       "port conflict — try \"Reset modem\" and connect again."
@@ -241,9 +243,9 @@ export class PatConnectionManager {
    * the one thing in the list that WL2GO does itself: Pat knows nothing about
    * ardopcf until it is already listening.
    */
-  beginModemStart(): void {
+  beginModemStart(transport: SessionTransport = "ardop"): void {
     this.active = true;
-    this.state = { ...idleState(), transport: "ardop" };
+    this.state = { ...idleState(), transport };
     this.patch({ stage: "starting-modem", error: null });
   }
 
@@ -342,7 +344,7 @@ export class PatConnectionManager {
     this.state = { ...this.state, transport };
     this.patch({ stage: "dialing", error: null, progress: null, messagesReceived: null });
     this.opts.onLog?.(
-      transport === "ardop"
+      isRadioTransport(transport)
         ? `Connecting to Winlink as ${callsign} over the air (${url})`
         : `Connecting to Winlink as ${callsign} over Telnet`,
     );

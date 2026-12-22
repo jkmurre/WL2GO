@@ -31,7 +31,7 @@
     "find-menu-address": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/find-civ-menu-address.mjs",
     "decode-rx-wav": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/decode-rx-wav.mjs",
     "pack:mac": "electron-vite build && bash scripts/pack-mac.sh",
-    "bootstrap": "npm install && npm run build:pat && npm run build:ardopcf && npm run build:rigctld && npm run build && npm run pack:mac"
+    "bootstrap": "npm install && npm run build:pat && npm run build:ardopcf && npm run build:rigctld && npm run build:xara && npm run build && npm run pack:mac"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

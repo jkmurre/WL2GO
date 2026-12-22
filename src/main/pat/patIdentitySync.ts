@@ -41,6 +41,8 @@ export function fingerprintIdentity(identity: DesiredIdentity): string {
   // then never apply it.
   hash.update(identity.ardopAddr);
   hash.update(" ");
+  hash.update(identity.varaAddr);
+  hash.update(" ");
   // Read at startup too, and more consequentially than the others: Pat opens
   // every rig in hamlib_rigs once (app/app.go:455-500) and every later ARDOP
   // connect hard-errors if the one ardop.rig names did not load
@@ -213,6 +215,7 @@ export class PatIdentitySync {
       mycall: read("mycall"),
       locator: read("locator"),
       ardopAddr: nested("ardop", "addr"),
+      varaAddr: nested("varahf", "addr"),
       rigAddr,
       predictionEngine: nested("prediction", "engine"),
       versionReportingDisabled: config?.["version_reporting_disabled"] === true,

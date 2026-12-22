@@ -29,7 +29,9 @@ import {
   type RadioProfileInput,
   type TxMode,
   DEFAULT_RIGCTLD_PORT,
+  DEFAULT_VARA_HF_BANDWIDTH,
   type HamlibConfig,
+  type RadioProfileMode,
 } from "./configSchema.ts";
 import { DEFAULT_PRESET_ID, findPreset } from "./pttPresets.ts";
 
@@ -42,6 +44,10 @@ import { DEFAULT_PRESET_ID, findPreset } from "./pttPresets.ts";
  */
 export interface WizardDraft {
   name: string;
+  /** Which modem the profile runs: ARDOP, or VARA HF through XARA. */
+  mode: RadioProfileMode;
+  /** VARA HF's default bandwidth, as text like the other select-backed numerics. */
+  varaBandwidth: string;
   kind: "usb" | "lan";
   /** Empty means "not selected", which is legal -- rig control is Module 10. */
   serialPort: string;
@@ -121,6 +127,8 @@ export function wizardSteps(kind: "usb" | "lan"): WizardStep[] {
 export function emptyDraft(): WizardDraft {
   return {
     name: "",
+    mode: "ardop",
+    varaBandwidth: String(DEFAULT_VARA_HF_BANDWIDTH),
     kind: "usb",
     serialPort: "",
     audioInput: null,
@@ -159,6 +167,8 @@ export function draftFromProfile(profile: RadioProfile): WizardDraft {
   return {
     ...base,
     name: profile.name,
+    mode: profile.mode,
+    varaBandwidth: String(profile.vara.bandwidth),
     kind: profile.interface.type,
     hostPort: String(profile.ardop.hostPort),
     serialPort: usb?.serialPort ?? "",
@@ -221,7 +231,9 @@ export function toProfileInput(draft: WizardDraft, id?: string): RadioProfileInp
   const base = {
     ...(id ? { id } : {}),
     name: draft.name,
+    mode: draft.mode,
     ardop: { hostPort: Number.parseInt(draft.hostPort, 10) },
+    vara: { bandwidth: Number.parseInt(draft.varaBandwidth, 10) },
     hamlib: hamlibFromDraft(draft),
     txMode: draft.txMode,
     ptt: pttFromDraft(draft),
@@ -369,7 +381,12 @@ export function stepIssues(draft: WizardDraft, step: WizardStep): string[] {
 // it (so a profile can never be saved invalid) and the test fails loudly enough
 // to send someone back here.
 function ownedByIdentity(issue: string): boolean {
-  return issue.includes("needs a name") || issue.includes("Unsupported mode");
+  return (
+    issue.includes("needs a name") ||
+    issue.includes("Unsupported mode") ||
+    issue.includes("Unsupported modem") ||
+    issue.includes("VARA HF bandwidth")
+  );
 }
 
 function ownedByLan(issue: string): boolean {
@@ -379,7 +396,7 @@ function ownedByLan(issue: string): boolean {
 }
 
 function ownedByPtt(issue: string): boolean {
-  return issue.startsWith("PTT ") || issue.startsWith("The PTT ");
+  return issue.startsWith("PTT ") || issue.startsWith("The PTT ") || issue.startsWith("VARA HF can key");
 }
 
 function ownedByDrive(issue: string): boolean {

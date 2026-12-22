@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { ARDOP_BANDWIDTHS, type ArdopBandwidth, isArdopBandwidth } from "../../../shared/ardopUrl.ts";
+import { ARDOP_BANDWIDTHS, isArdopBandwidth } from "../../../shared/ardopUrl.ts";
+import { isVaraBandwidthString, VARA_HF_BANDWIDTH_STRINGS } from "../../../shared/varaUrl.ts";
+import type { RadioProfileMode } from "../../../shared/configSchema.ts";
 import { radioOnlyProblem } from "../../../shared/hybridNetwork.ts";
 
 /**
@@ -20,10 +22,15 @@ export interface DirectCallDialogProps {
   /** The remembered Radio-Only toggle, shared with the station browser. */
   radioOnly: boolean;
   onRadioOnlyChange: (value: boolean) => void;
+  /** The active profile's modem; decides which bandwidths are offered. */
+  mode?: RadioProfileMode;
+  /** VARA HF only: the profile's own bandwidth, the default choice. */
+  defaultVaraBandwidth?: number;
   onClose: () => void;
   onCall: (call: {
     target: string;
-    bandwidth: ArdopBandwidth;
+    /** "500MAX"-style for ARDOP, "2300"-style for VARA HF. */
+    bandwidth: string;
     dialKhz: number | null;
     radioOnly: boolean;
   }) => void;
@@ -36,7 +43,9 @@ const LAST_CALL_KEY = "wl2go.directCall";
 
 interface Remembered {
   target?: string;
+  /** The last ARDOP bandwidth; VARA's is remembered separately so neither clobbers the other. */
   bandwidth?: string;
+  varaBandwidth?: string;
   dialKhz?: string;
 }
 
@@ -55,13 +64,23 @@ export function DirectCallDialog({
   onRadioOnlyChange,
   onClose,
   onCall,
+  mode = "ardop",
+  defaultVaraBandwidth = 2300,
 }: DirectCallDialogProps) {
+  const vara = mode === "vara-hf";
   const last = remembered();
   const [target, setTarget] = useState(last.target ?? "");
   const [dialKhz, setDialKhz] = useState(last.dialKhz ?? "");
-  const [bandwidth, setBandwidth] = useState<ArdopBandwidth>(
-    last.bandwidth && isArdopBandwidth(last.bandwidth) ? last.bandwidth : "500MAX",
+  const [bandwidth, setBandwidth] = useState<string>(() =>
+    vara
+      ? last.varaBandwidth && isVaraBandwidthString(last.varaBandwidth)
+        ? last.varaBandwidth
+        : String(defaultVaraBandwidth)
+      : last.bandwidth && isArdopBandwidth(last.bandwidth)
+        ? last.bandwidth
+        : "500MAX",
   );
+  const bandwidths: readonly string[] = vara ? VARA_HF_BANDWIDTH_STRINGS : ARDOP_BANDWIDTHS;
 
   const callsign = target.trim().toUpperCase();
   const callsignOk = CALLSIGN_RE.test(callsign);
@@ -78,7 +97,12 @@ export function DirectCallDialog({
     try {
       localStorage.setItem(
         LAST_CALL_KEY,
-        JSON.stringify({ target: callsign, bandwidth, dialKhz: dialKhz.trim() }),
+        JSON.stringify({
+          ...last,
+          target: callsign,
+          ...(vara ? { varaBandwidth: bandwidth } : { bandwidth }),
+          dialKhz: dialKhz.trim(),
+        }),
       );
     } catch {
       // A convenience only; a blocked localStorage must not block the call.
@@ -147,12 +171,12 @@ export function DirectCallDialog({
             className="field__input"
             value={bandwidth}
             onChange={(e) => {
-              if (isArdopBandwidth(e.target.value)) setBandwidth(e.target.value);
+              if (bandwidths.includes(e.target.value)) setBandwidth(e.target.value);
             }}
           >
-            {ARDOP_BANDWIDTHS.map((bw) => (
+            {bandwidths.map((bw) => (
               <option key={bw} value={bw}>
-                {bw}
+                {vara ? `${bw} Hz` : bw}
               </option>
             ))}
           </select>

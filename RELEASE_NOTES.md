@@ -25,6 +25,15 @@ The first public test build of WL2GO, an all-in-one Winlink email client for ama
 
    Each new test build asks again, because its signature changes.
 
+## New in v2612-1: VARA HF
+
+- **VARA HF connections.** Set a Radio Profile's **Modem** to **VARA HF** (in Settings, or on the first step of the setup wizard) to call VARA HF gateways. WL2GO runs [XARA](https://github.com/Tom-Neverwinter/xara-streisand), a bundled open-source modem that works with VARA HF 4.9. You don't need to install VARA or anything else.
+- With VARA HF the station browser lists only VARA HF gateways, and each one is called at the bandwidth it advertises (500, 2300 or 2750 Hz). Direct calls use the profile's bandwidth.
+- Keying works as it does for ARDOP: VOX, serial RTS, through rig control, or a CAT command with the **Icom CI-V preset**. Custom CAT hex strings are ARDOP-only.
+- Set the transmit drive with the slider in the profile, and check the ALC on the first few transmissions. The drive-level tuning window and the pre-call clear-channel check are ARDOP-only for now. With VARA HF, Pat checks for a busy channel before it dials.
+- A VARA HF profile needs the radio's audio output chosen by name. It won't transmit into the Mac's default output.
+- Existing profiles stay on ARDOP. The config file moves to schema 7, so an older WL2GO build backs it up instead of misreading it.
+
 ## What's in this build
 
 - **Telnet** connections to the Winlink CMS over the internet.

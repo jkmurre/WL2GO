@@ -11,7 +11,15 @@ import {
 import { useDeviceLists } from "../../hooks/useDeviceLists.ts";
 import { useAudioTest } from "../../hooks/useAudioTest.ts";
 import { AudioDevicePicker, RescanBar, SerialPortPicker } from "./DevicePickers.tsx";
-import { BusyDetField, DriveLevelField, LanFields, PttFields, RigControlFields } from "./ProfileFieldGroups.tsx";
+import {
+  BusyDetField,
+  DriveLevelField,
+  LanFields,
+  ModemFields,
+  PttFields,
+  RigControlFields,
+  VaraDriveLevelField,
+} from "./ProfileFieldGroups.tsx";
 import { TestVerdict } from "./RadioProfileWizard.tsx";
 
 export interface RadioProfileEditorProps {
@@ -92,6 +100,8 @@ export function RadioProfileEditor({
         <div className="field__help">Whatever helps you recognise this setup.</div>
       </div>
 
+      <ModemFields draft={draft} update={update} />
+
       <fieldset className="field">
         <legend className="field__label">How is the radio connected?</legend>
         <div className="field__radios">
@@ -125,8 +135,14 @@ export function RadioProfileEditor({
           />
           <RigControlFields draft={draft} update={update} ports={devices.serial} />
           <PttFields draft={draft} update={update} ports={devices.serial} />
-          <DriveLevelField draft={draft} update={update} />
-          <BusyDetField draft={draft} update={update} />
+          {draft.mode === "vara-hf" ? (
+            <VaraDriveLevelField draft={draft} update={update} />
+          ) : (
+            <>
+              <DriveLevelField draft={draft} update={update} />
+              <BusyDetField draft={draft} update={update} />
+            </>
+          )}
           <AudioDevicePicker
             id="audio-input"
             label="Audio input (from radio)"
@@ -171,6 +187,7 @@ export function RadioProfileEditor({
         />
       )}
 
+      {draft.mode === "ardop" ? (
       <div className="field">
         <label className="field__label" htmlFor="ardop-port">
           ARDOP host port
@@ -184,6 +201,7 @@ export function RadioProfileEditor({
         />
         <div className="field__help">Leave at {DEFAULT_ARDOP_HOST_PORT} unless something else is using that port.</div>
       </div>
+      ) : null}
 
       {showErrors && issues.length ? (
         <div className="settings__error">

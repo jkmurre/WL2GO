@@ -29,6 +29,7 @@ function identity(over: Partial<DesiredIdentity> = {}): DesiredIdentity {
     mycall: "W1AW",
     locator: "FN31pr",
     ardopAddr: "127.0.0.1:8515",
+    varaAddr: "127.0.0.1:8300",
     rigAddr: null,
     predictionEngine: "voacap-api",
     versionReportingDisabled: false,
@@ -208,6 +209,7 @@ describe("PatIdentitySync", () => {
       locator: "FN31pr",
       secure_login_password: "",
       ardop: { addr: "127.0.0.1:8515" },
+      varahf: { addr: "127.0.0.1:8300" },
       prediction: { engine: "voacap-api" },
     });
     const { instance, restarts } = sync();
@@ -223,6 +225,7 @@ describe("PatIdentitySync", () => {
       locator: "FN31pr",
       secure_login_password: "",
       ardop: { addr: "127.0.0.1:8515" },
+      varahf: { addr: "127.0.0.1:8300" },
       prediction: { engine: "" },
     });
     const { instance, restarts } = sync();
@@ -242,6 +245,7 @@ describe("PatIdentitySync", () => {
       locator: "FN31pr",
       secure_login_password: "",
       ardop: { addr: "127.0.0.1:8515" },
+      varahf: { addr: "127.0.0.1:8300" },
       prediction: { engine: "voacap-api" },
     });
     const { instance, restarts } = sync();

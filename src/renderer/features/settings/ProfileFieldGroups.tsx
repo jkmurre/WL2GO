@@ -1,6 +1,13 @@
 import { useState } from "react";
 import type { SerialPortInfo } from "../../../shared/ipcContract.ts";
-import { TX_MODES, icomPttCommands, type PttMethod, type TxMode } from "../../../shared/configSchema.ts";
+import {
+  TX_MODES,
+  VARA_HF_BANDWIDTHS,
+  driveLevelToVaraDb,
+  icomPttCommands,
+  type PttMethod,
+  type TxMode,
+} from "../../../shared/configSchema.ts";
 import { txModeLabel, txModeNote } from "../../../shared/rigModes.ts";
 import {
   CUSTOM_PRESET_ID,
@@ -183,6 +190,93 @@ export function DriveLevelField({ draft, update }: DraftFieldsProps) {
           onCancel={() => setTuning(false)}
         />
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Which modem the profile runs, and VARA HF's bandwidth when that is the one.
+ *
+ * Everything else in the profile -- devices, rig control, keying -- is shared,
+ * so switching modem keeps it all. Only the fields that mean nothing to the
+ * chosen modem are hidden elsewhere in the form.
+ */
+export function ModemFields({ draft, update }: DraftFieldsProps) {
+  return (
+    <>
+      <fieldset className="field">
+        <legend className="field__label">Modem</legend>
+        <div className="field__radios">
+          <label className="radio">
+            <input type="radio" checked={draft.mode === "ardop"} onChange={() => update({ mode: "ardop" })} />
+            <span>ARDOP</span>
+          </label>
+          <label className="radio">
+            <input type="radio" checked={draft.mode === "vara-hf"} onChange={() => update({ mode: "vara-hf" })} />
+            <span>VARA HF</span>
+          </label>
+        </div>
+        <div className="field__help">
+          {draft.mode === "vara-hf"
+            ? "Calls VARA HF gateways with XARA, an open-source modem that works with VARA HF 4.9. " +
+              "The station list shows VARA HF gateways only."
+            : "Calls ARDOP gateways with ardopcf. The station list shows ARDOP gateways only."}
+        </div>
+      </fieldset>
+      {draft.mode === "vara-hf" ? (
+        <div className="field">
+          <label className="field__label" htmlFor="vara-bandwidth">
+            VARA HF bandwidth
+          </label>
+          <select
+            id="vara-bandwidth"
+            className="field__input field__input--narrow"
+            value={draft.varaBandwidth}
+            onChange={(e) => update({ varaBandwidth: e.target.value })}
+          >
+            {VARA_HF_BANDWIDTHS.map((bw) => (
+              <option key={bw} value={String(bw)}>
+                {bw} Hz
+              </option>
+            ))}
+          </select>
+          <div className="field__help">
+            Used for direct calls. A gateway picked from the station list is always called at the
+            bandwidth it advertises. 2300 Hz is what most gateways run.
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Transmit drive for a VARA HF profile: a slider with the dB value XARA gets.
+ *
+ * Not the tuning window: that measures ardopcf's two-tone test, which says
+ * nothing reliable about XARA's OFDM signal at the same setting. Set it the
+ * ordinary way, by watching the ALC on the first transmissions.
+ */
+export function VaraDriveLevelField({ draft, update }: DraftFieldsProps) {
+  return (
+    <div className="field">
+      <label className="field__label" htmlFor="vara-drive">
+        Transmit drive — {draft.driveLevel} ({driveLevelToVaraDb(draft.driveLevel)} dB)
+      </label>
+      <input
+        id="vara-drive"
+        type="range"
+        min={0}
+        max={100}
+        step={1}
+        value={draft.driveLevel}
+        onChange={(e) => update({ driveLevel: Number(e.target.value) })}
+      />
+      <div className="field__help">
+        Scales the audio the VARA modem transmits; 100 is the modem&rsquo;s own default of{" "}
+        {driveLevelToVaraDb(100)} dB. Lower it until the radio&rsquo;s ALC meter barely moves on the
+        first transmissions.
+      </div>
     </div>
   );
 }

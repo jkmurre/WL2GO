@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { sortStations, toStationRows, type StationRow, type StationSort } from "../../shared/stationList.ts";
+import type { RadioProfileMode } from "../../shared/configSchema.ts";
 
 export interface UseStationsResult {
   rows: StationRow[];
@@ -15,15 +16,16 @@ export interface UseStationsResult {
 /**
  * The RMS gateway list.
  *
- * Fetched with mode=ardop, because this list exists to answer "who can I call
- * over the air" and a VARA-only gateway is not an answer WL2GO can act on.
+ * Fetched for the active profile's modem only (mode=ardop or mode=varahf),
+ * because this list exists to answer "who can I call over the air with this
+ * radio", and a gateway on the other modem is not an answer to that.
  *
  * An error here is not fatal and not hidden: Pat serves the list from a local
  * cache when it cannot reach api.winlink.org, so being offline usually still
  * produces a list. When it does not, the operator needs to know the list is
  * stale or absent rather than that there are no stations.
  */
-export function useStations(open: boolean): UseStationsResult {
+export function useStations(open: boolean, mode: RadioProfileMode = "ardop"): UseStationsResult {
   const [rows, setRows] = useState<StationRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,7 +40,7 @@ export function useStations(open: boolean): UseStationsResult {
     setError(null);
 
     window.wl2go.pat
-      .rmsList({ mode: "ardop", ...(force ? { forceDownload: true } : {}) })
+      .rmsList({ mode: mode === "vara-hf" ? "varahf" : "ardop", ...(force ? { forceDownload: true } : {}) })
       .then((list) => {
         if (!live) return;
         setRows(toStationRows(list));
@@ -54,7 +56,7 @@ export function useStations(open: boolean): UseStationsResult {
     return () => {
       live = false;
     };
-  }, [open, nonce, force]);
+  }, [open, nonce, force, mode]);
 
   const refresh = useCallback((forceDownload = false) => {
     setForce(forceDownload);

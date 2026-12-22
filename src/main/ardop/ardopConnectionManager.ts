@@ -1,4 +1,13 @@
-// One ARDOP session, from cold modem to disconnected.
+// One radio session -- ARDOP or VARA HF -- from cold modem to disconnected.
+//
+// Named for ARDOP because ARDOP came first; the active profile's `mode` picks
+// the modem. Everything that is about the RADIO (rig set-up, pre-tune, the
+// unkey guarantees, the teardown order) is shared. What differs is the modem
+// (ardopcf or XARA), the URL scheme, and two ARDOP-only steps -- the
+// clear-channel check over ardopcf's host socket and the console-driven wait
+// for the final station ID -- which a VARA session skips: Pat holds VARA's one
+// command connection for the whole session and checks for a busy channel
+// itself, and XARA sends its own ID.
 //
 // The Telnet path is a single call to Pat and nothing else has to happen first.
 // An RF session is four things in order -- resolve the devices, start the
@@ -19,6 +28,9 @@ import type {
 } from "../../shared/ipcContract.ts";
 import { lanReadinessIssues, type RadioProfile } from "../../shared/configSchema.ts";
 import { buildArdopUrl, isArdopBandwidth } from "../../shared/ardopUrl.ts";
+import { buildVaraUrl, isVaraBandwidthString } from "../../shared/varaUrl.ts";
+import type { XaraProcessManager } from "../vara/xaraProcessManager.ts";
+import { mapToXaraDevice } from "../vara/xaraDevices.ts";
 import { resolveAudioDevice, type ResolvedAudioDevice } from "../audio/deviceResolver.ts";
 import type { ArdopProcessManager } from "./ardopProcessManager.ts";
 import type { PatConnectionManager } from "../pat/patConnectionManager.ts";
@@ -54,6 +66,10 @@ export interface ArdopConnectionOptions {
   getProfile: () => RadioProfile | null;
   listAudioDevices: () => Promise<AudioDevice[]>;
   getModem: () => ArdopProcessManager | null;
+  /** The VARA HF modem. Absent (the default, and in older tests) means VARA profiles cannot connect. */
+  getVaraModem?: () => XaraProcessManager | null;
+  /** WL2GO's rigctld as "host:port", for XARA keying through rig control. */
+  getRigctldAddr?: () => string | null;
   getSession: () => PatConnectionManager | null;
   /** Rig control, when the build has it. Null means "no radio control at all". */
   getRig?: () => RigSession | null;
@@ -85,6 +101,12 @@ export interface ArdopConnectionOptions {
    * default, and the test seam) means stop immediately, as before.
    */
   getSignOffWaiter?: () => FinalIdWatcher | null;
+}
+
+/** What a session needs from either modem. */
+interface SessionModem {
+  start(): Promise<void>;
+  stop(): Promise<void>;
 }
 
 /** What the clear-channel check needs from a host client. */
@@ -153,6 +175,19 @@ export function assessRadioReadiness(
   const playback = resolveAudioDevice(usb.audioOutput, devices, "playback");
   if (!playback.ok) return { ok: false, reason: playback.message, warnings: [] };
 
+  if (profile.mode === "vara-hf" && usb.audioOutput === null) {
+    // XARA will not transmit into "whatever macOS is routing sound to", and
+    // it is right not to. Said here so the menu entry explains itself. The
+    // SAVED selection is what is checked: a null one resolves to the actual
+    // default device -- usually the computer's speakers -- so checking the
+    // resolved device would wave it through.
+    return {
+      ok: false,
+      reason: "VARA HF needs the radio's audio output chosen by name in the profile, not the system default.",
+      warnings: [],
+    };
+  }
+
   // Everything below is a warning on purpose. A missing PTT setting does not
   // stop a session -- plenty of interfaces key on audio -- and refusing here
   // would strand an operator whose radio is in VOX.
@@ -196,6 +231,8 @@ export class ArdopConnectionManager {
    * second wait after the first already let the sign-off through.
    */
   private signOffWait: Promise<SignOffOutcome> | null = null;
+  /** False for a VARA session: the sign-off watcher only understands ardopcf. */
+  private sessionUsesSignOff = true;
 
   constructor(options: ArdopConnectionOptions) {
     this.opts = options;
@@ -204,7 +241,8 @@ export class ArdopConnectionManager {
   /** Starts (once) and returns the session's sign-off wait. Never rejects. */
   private awaitSignOff(): Promise<SignOffOutcome> {
     if (!this.signOffWait) {
-      const watcher = this.opts.getSignOffWaiter?.() ?? null;
+      // The watcher reads ardopcf's console; a VARA session has nothing for it.
+      const watcher = this.sessionUsesSignOff ? (this.opts.getSignOffWaiter?.() ?? null) : null;
       this.signOffWait = watcher
         ? watcher.wait().catch((): SignOffOutcome => "quiet")
         : Promise.resolve("quiet" as const);
@@ -248,9 +286,6 @@ export class ArdopConnectionManager {
     if (!session) throw new Error("The protocol engine is not running.");
     if (this.running) throw new Error("A radio session is already in progress.");
 
-    const modem = this.opts.getModem();
-    if (!modem) throw new Error("The modem is not available.");
-
     // Refused BEFORE anything slow or on the air. Pat implements Radio-Only by
     // appending "-T" to the callsign and cannot do that to one that already
     // carries an SSID -- but its refusal (connect.go:133-137) is a bare log
@@ -269,14 +304,52 @@ export class ArdopConnectionManager {
       throw new Error(assessRadioReadiness(profile, []).reason ?? "This profile cannot be used on the air yet.");
     }
 
+    const vara = profile.mode === "vara-hf";
+    const ardopModem = vara ? null : this.opts.getModem();
+    const varaModem = vara ? (this.opts.getVaraModem?.() ?? null) : null;
+    const modem: SessionModem | null = vara ? varaModem : ardopModem;
+    if (!modem) throw new Error(vara ? "The VARA HF modem is not available." : "The modem is not available.");
+
     const devices = await this.opts.listAudioDevices();
-    const capture = requireDevice(resolveAudioDevice(profile.interface.usb.audioInput, devices, "capture"));
-    const playback = requireDevice(resolveAudioDevice(profile.interface.usb.audioOutput, devices, "playback"));
+    const captureResolved = resolveAudioDevice(profile.interface.usb.audioInput, devices, "capture");
+    const playbackResolved = resolveAudioDevice(profile.interface.usb.audioOutput, devices, "playback");
+    const capture = requireDevice(captureResolved);
+    const playback = requireDevice(playbackResolved);
+
+    // XARA opens CoreAudio devices by UID, so map the resolved devices across
+    // before anything touches the radio. A device XARA cannot pair up is
+    // refused here, by name, rather than as a modem that exits on startup.
+    let varaCapture = "";
+    let varaPlayback = "";
+    if (varaModem) {
+      const xaraDevices = await varaModem.listDevices();
+      // A "system default" selection goes across as null, never as the device
+      // it happens to resolve to today: for playback that is usually the
+      // computer's speakers, and mapToXaraDevice refuses it by name.
+      const usb = profile.interface.usb;
+      const cap = mapToXaraDevice(
+        usb.audioInput && captureResolved.ok ? captureResolved.device : null,
+        devices,
+        xaraDevices,
+        "capture",
+      );
+      const play = mapToXaraDevice(
+        usb.audioOutput && playbackResolved.ok ? playbackResolved.device : null,
+        devices,
+        xaraDevices,
+        "playback",
+      );
+      if (!cap.ok) throw new Error(cap.message);
+      if (!play.ok) throw new Error(play.message);
+      varaCapture = cap.uid;
+      varaPlayback = play.uid;
+    }
 
     this.running = true;
     // Set before anything slow happens: starting the modem is the first thing
     // an operator watches, and on a busy machine it is not instant.
-    session.beginModemStart();
+    session.beginModemStart(vara ? "varahf" : "ardop");
+    this.sessionUsesSignOff = !vara;
 
     // A blank sign-off slate for this session: the watcher's PTT history and
     // any previous session's settled wait must not leak into this one.
@@ -312,49 +385,67 @@ export class ArdopConnectionManager {
     }
 
     try {
-      this.opts.onLog?.(
-        `Starting the modem for "${profile.name}" on port ${profile.ardop.hostPort} ` +
-          `(capture ${capture}, playback ${playback})`,
-      );
-      // The resolved devices and the profile's keying have to be handed to the
-      // modem, not merely logged. The session modem is a launch-time singleton
-      // that knows nothing about the active profile until this call; without it
-      // every on-air session spawned NOSOUND with no PTT, so the modem could
-      // neither hear the radio nor key it.
-      //
-      // No webguiPort: only the tuning session gets one, on a scratch port.
-      modem.configure({
-        captureDevice: capture,
-        playbackDevice: playback,
-        ptt: profile.ptt,
-        // The profile's transmit drive, applied the only way it can be on a
-        // modem Pat will attach to: ardopcf keeps ONE host control socket, so
-        // -H at spawn is the sole route in. Without this every on-air session
-        // ran at ardopcf's built-in 100 (ARDOPC.c:105) no matter what the
-        // operator had set, and the tuning window's whole purpose was defeated
-        // the moment they closed it.
-        hostCommands: [
-          `DRIVELEVEL ${profile.driveLevel}`,
-          // The busy detector's sensitivity, per profile: two radios can sit
-          // on very different noise floors, and the operator's only lever
-          // for a channel that reports busy with nothing on it.
-          `BUSYDET ${profile.busyDetLevel}`,
-          // The target's bandwidth too, when the row names a valid one: the
-          // busy detector sizes its passband from ARQBandwidth (ARDOPC.c:2100),
-          // and Pat only sets it at dial time -- AFTER the clear-channel
-          // check, which otherwise listens across the default 2000MAX however
-          // narrow the actual call will be. Pat re-sends the same value when
-          // it dials, harmlessly.
-          ...(request.bandwidth && isArdopBandwidth(request.bandwidth)
-            ? [`ARQBW ${request.bandwidth}`]
-            : []),
-        ],
-        // On only when Settings > Diagnostics enables it, under the developer
-        // overrides in rxRecording.ts -- which also says why the log alone
-        // cannot tell "heard nothing" from "heard it and discarded it".
-        recordRxAudioDir: rxRecordingDir(logDirectory(), this.opts.isRxRecordingEnabled?.() ?? false),
-      });
-      await modem.start();
+      if (varaModem) {
+        this.opts.onLog?.(
+          `Starting the VARA HF modem for "${profile.name}" at ${profile.vara.bandwidth} Hz ` +
+            `(capture ${varaCapture}, playback ${varaPlayback})`,
+        );
+        varaModem.configure({
+          callsign: (this.opts.getCallsign?.() ?? "").trim().toUpperCase(),
+          bandwidth: profile.vara.bandwidth,
+          captureDevice: varaCapture,
+          playbackDevice: varaPlayback,
+          ptt: profile.ptt,
+          rigctldAddr: this.opts.getRigctldAddr?.() ?? null,
+          driveLevel: profile.driveLevel,
+          recordDir: rxRecordingDir(logDirectory(), this.opts.isRxRecordingEnabled?.() ?? false),
+        });
+        await varaModem.start();
+      } else if (ardopModem) {
+        this.opts.onLog?.(
+          `Starting the modem for "${profile.name}" on port ${profile.ardop.hostPort} ` +
+            `(capture ${capture}, playback ${playback})`,
+        );
+        // The resolved devices and the profile's keying have to be handed to the
+        // modem, not merely logged. The session modem is a launch-time singleton
+        // that knows nothing about the active profile until this call; without it
+        // every on-air session spawned NOSOUND with no PTT, so the modem could
+        // neither hear the radio nor key it.
+        //
+        // No webguiPort: only the tuning session gets one, on a scratch port.
+        ardopModem.configure({
+          captureDevice: capture,
+          playbackDevice: playback,
+          ptt: profile.ptt,
+          // The profile's transmit drive, applied the only way it can be on a
+          // modem Pat will attach to: ardopcf keeps ONE host control socket, so
+          // -H at spawn is the sole route in. Without this every on-air session
+          // ran at ardopcf's built-in 100 (ARDOPC.c:105) no matter what the
+          // operator had set, and the tuning window's whole purpose was defeated
+          // the moment they closed it.
+          hostCommands: [
+            `DRIVELEVEL ${profile.driveLevel}`,
+            // The busy detector's sensitivity, per profile: two radios can sit
+            // on very different noise floors, and the operator's only lever
+            // for a channel that reports busy with nothing on it.
+            `BUSYDET ${profile.busyDetLevel}`,
+            // The target's bandwidth too, when the row names a valid one: the
+            // busy detector sizes its passband from ARQBandwidth (ARDOPC.c:2100),
+            // and Pat only sets it at dial time -- AFTER the clear-channel
+            // check, which otherwise listens across the default 2000MAX however
+            // narrow the actual call will be. Pat re-sends the same value when
+            // it dials, harmlessly.
+            ...(request.bandwidth && isArdopBandwidth(request.bandwidth)
+              ? [`ARQBW ${request.bandwidth}`]
+              : []),
+          ],
+          // On only when Settings > Diagnostics enables it, under the developer
+          // overrides in rxRecording.ts -- which also says why the log alone
+          // cannot tell "heard nothing" from "heard it and discarded it".
+          recordRxAudioDir: rxRecordingDir(logDirectory(), this.opts.isRxRecordingEnabled?.() ?? false),
+        });
+        await ardopModem.start();
+      }
     } catch (err: unknown) {
       this.running = false;
       await rig?.restore(rigSnapshot);
@@ -407,8 +498,11 @@ export class ArdopConnectionManager {
 
       // Listen before transmitting. Ten consecutive clear seconds are required
       // before the dial; a busy channel holds the call and asks the operator.
+      // ARDOP only: the check attaches to ardopcf's host socket, which Pat
+      // has not opened yet. Pat's varahf transport keeps VARA's single command
+      // connection itself and refuses to dial into a busy channel.
       session.beginChannelCheck();
-      const verdict = await this.runChannelCheck(modem);
+      const verdict = ardopModem ? await this.runChannelCheck(ardopModem) : "clear";
       if (verdict === "abort") {
         session.failSession("The call was cancelled while waiting for a clear channel.");
         this.opts.onLog?.(`The call to ${request.target} was cancelled during the channel check`);
@@ -418,23 +512,36 @@ export class ArdopConnectionManager {
         this.opts.onLog?.("Transmitting on a busy channel at the operator's request");
       }
 
-      const url = buildArdopUrl({
-        target: request.target,
-        bandwidth: request.bandwidth ?? null,
-        // Dropped when we already tuned: one VFO writer per session, and for
-        // this one it is WL2GO. See the pre-tune above and rigSession.ts.
-        dialKhz: tunedByUs ? null : dialKhz,
-        // Only with a rig behind it. A freq= on a URL Pat has no VFO for does
-        // not fail to tune, it fails the session before dialling with an error
-        // naming nothing -- see shared/ardopUrl.ts.
-        rigConfigured: profile.hamlib !== null,
-        radioOnly: request.radioOnly === true,
-      });
+      const url = vara
+        ? buildVaraUrl({
+            target: request.target,
+            // Always explicit: a row's advertised bandwidth, else the profile's.
+            // Pat's own varahf.bandwidth is a fixed default (patConfigFile.ts).
+            bandwidth:
+              request.bandwidth && isVaraBandwidthString(request.bandwidth)
+                ? request.bandwidth
+                : String(profile.vara.bandwidth),
+            dialKhz: tunedByUs ? null : dialKhz,
+            rigConfigured: profile.hamlib !== null,
+            radioOnly: request.radioOnly === true,
+          })
+        : buildArdopUrl({
+            target: request.target,
+            bandwidth: request.bandwidth ?? null,
+            // Dropped when we already tuned: one VFO writer per session, and for
+            // this one it is WL2GO. See the pre-tune above and rigSession.ts.
+            dialKhz: tunedByUs ? null : dialKhz,
+            // Only with a rig behind it. A freq= on a URL Pat has no VFO for does
+            // not fail to tune, it fails the session before dialling with an error
+            // naming nothing -- see shared/ardopUrl.ts.
+            rigConfigured: profile.hamlib !== null,
+            radioOnly: request.radioOnly === true,
+          });
       this.opts.onLog?.(`Calling ${request.target} over the air`);
       // beforeFinish: the session is not "finished" until the final station
       // ID is off the air -- Pat reports the mail exchange over up to three
       // seconds BEFORE ardopcf's deferred IDFrame + CW ID even starts.
-      return await session.connect("ardop", url, {
+      return await session.connect(vara ? "varahf" : "ardop", url, {
         modemStarted: true,
         beforeFinish: () => this.awaitSignOff(),
       });
@@ -609,8 +716,12 @@ export class ArdopConnectionManager {
     // 3. Kill the modem, which is what stops the audio, then command the unkey
     //    on the profile's own keying path as the last unconditional guard.
     try {
-      const modem = this.opts.getModem();
-      if (modem) await modem.resetModem();
+      // Both modems, not only the profile's: the operator may have switched
+      // profiles mid-session, and Stop has to silence whatever is running.
+      const ardop = this.opts.getModem();
+      const varaModem = this.opts.getVaraModem?.() ?? null;
+      if (profile?.mode !== "vara-hf" || ardop?.isRunning()) await ardop?.resetModem();
+      if (profile?.mode === "vara-hf" || varaModem?.isRunning()) await varaModem?.resetModem();
     } catch (err: unknown) {
       problems.push(`the modem could not be stopped (${message(err)})`);
     }
@@ -650,6 +761,11 @@ export function describeModemFailure(reason: string): string {
     // The stale-port case, which has its own recovery action.
     return reason;
   }
+  // XARA, unlike ardopcf, says why it refused to start (a device it cannot
+  // open, a PTT port that is wrong), and xaraProcessManager appends that line.
+  // Its own words beat a guess.
+  const xara = /^xara exited with code=\S+ signal=\S+ before opening its command port: (.+)$/s.exec(reason);
+  if (xara) return `The VARA modem did not start: ${xara[1]}`;
   if (/exited with code/i.test(reason)) {
     return (
       `The modem started and then stopped immediately. That almost always means it could not open ` +

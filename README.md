@@ -14,7 +14,7 @@ Builds aren't packaged for Windows or Linux yet.
 
 ## Features
 
-- **Connections:** Telnet to the Winlink CMS, and ARDOP over HF through a bundled soft-modem.
+- **Connections:** Telnet to the Winlink CMS, plus ARDOP and VARA HF over the air through bundled open-source soft-modems. Each Radio Profile picks its modem.
 - **Radio Profiles:** each profile bundles the mode, audio/serial interface and rig control settings, so reconnecting takes one click. A guided setup wizard walks you through creating one.
 - **Rig control** through Hamlib's `rigctld`: frequency, mode, PTT, drive level and tuning.
 - **Leaves the radio as it found it:** WL2GO saves the radio's frequency and mode when it connects and restores them on disconnect or quit. Then it sends PTT off on its own, whether or not the restore worked.
@@ -23,12 +23,13 @@ Builds aren't packaged for Windows or Linux yet.
 
 ## How it works
 
-WL2GO is an Electron app that runs three open-source programs as local subprocesses:
+WL2GO is an Electron app that runs four open-source programs as local subprocesses:
 
 | Component | Role | License |
 |---|---|---|
 | [Pat](https://github.com/la5nta/pat) | Winlink protocol engine, driven through its local HTTP/WebSocket API | MIT |
 | [ardopcf](https://github.com/pflarue/ardop) | ARDOP soft-modem (built with a PortAudio backend on macOS) | MIT |
+| [XARA](https://github.com/Tom-Neverwinter/xara-streisand) | VARA HF compatible soft-modem (Rust, CoreAudio) | MIT |
 | [Hamlib](https://github.com/Hamlib/Hamlib) `rigctld` | CAT/PTT rig control | GPL-2.0 (rigctld), LGPL-2.1 (libhamlib) |
 
 Each one is built from a pinned upstream commit or checksummed tarball, with a small set of patches in [vendor/](vendor/). Every subprocess listens on loopback only. Pat's API is protected by a token generated at each launch.
@@ -42,19 +43,21 @@ The bundled programs are built for the macOS version you build on, so the app ru
 - Node.js 22.18 or later
 - Go 1.27.4 or later (stdlib security fixes reach Pat only through the toolchain)
 - Xcode Command Line Tools (`xcode-select --install`)
+- [rustup](https://rustup.rs), for XARA. The build installs its pinned Rust toolchain itself.
 - git and curl
 
 ```sh
 npm run bootstrap
 ```
 
-This installs npm dependencies, builds Pat, ardopcf and rigctld from source into `resources/bin/`, builds the app, and packages an ad-hoc-signed `release/mac-arm64/WL2GO.app`. The steps can also be run one at a time:
+This installs npm dependencies, builds Pat, ardopcf, rigctld and XARA from source into `resources/bin/`, builds the app, and packages an ad-hoc-signed `release/mac-arm64/WL2GO.app`. The steps can also be run one at a time:
 
 ```sh
 npm install
 npm run build:pat
 npm run build:ardopcf
 npm run build:rigctld
+npm run build:xara
 npm run pack:mac
 ```
 

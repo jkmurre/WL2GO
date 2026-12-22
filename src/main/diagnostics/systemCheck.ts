@@ -26,6 +26,8 @@ export interface SystemCheckInput {
   patState: PatProcessState;
   getPatStatus: () => Promise<PatStatus>;
   ardopState: ArdopProcessState;
+  /** The VARA HF modem (XARA). Optional so older call sites and tests need not supply it. */
+  xaraState?: ArdopProcessState;
   /** Runs the modem with audio disabled to prove it is executable. */
   runModemSelfTest: () => Promise<void>;
   /**
@@ -306,6 +308,26 @@ export async function runSystemCheck(input: SystemCheckInput): Promise<Diagnosti
         ? "This binary was built for a different platform. Rebuild it: npm run build:ardopcf"
         : undefined,
   });
+
+  // XARA has no audio-free self-test the way ardopcf's NOSOUND does: without
+  // --radio it refuses real playback, and with it would open the sound card.
+  // Present and runnable on this machine is what can be checked safely.
+  if (input.xaraState) {
+    const xara = input.xaraState.binary;
+    checks.push({
+      id: "xara-binary",
+      label: "VARA HF modem (XARA) vendored",
+      status: !xara?.exists ? "fail" : xara.matchesHost ? "pass" : "fail",
+      detail: !xara?.exists
+        ? "Not found"
+        : `${xara.format}/${xara.arch} on host ${platform}/${arch}`,
+      hint: !xara?.exists
+        ? "Build it from source with: npm run build:xara"
+        : xara.matchesHost
+          ? undefined
+          : "This binary was built for a different platform. Rebuild it: npm run build:xara",
+    });
+  }
 
   if (ardopBinary?.exists && ardopBinary.matchesHost && input.modemInUse) {
     // Not run, and not a failure. The modem is doing exactly what it is for.

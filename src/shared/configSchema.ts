@@ -10,7 +10,7 @@
 // store (see src/main/config/secretStore.ts), which means this type structurally
 // cannot leak one to the renderer.
 
-export const CONFIG_SCHEMA_VERSION = 6;
+export const CONFIG_SCHEMA_VERSION = 7;
 
 /** ardopcf's default TCP command port; the data port is always one higher. */
 export const DEFAULT_ARDOP_HOST_PORT = 8515;
@@ -60,8 +60,68 @@ export interface StationIdentity {
   shareWithWinlink: boolean;
 }
 
-/** VARA and Packet are explicitly out of MVP scope, so ARDOP is the only mode. */
-export type RadioProfileMode = "ardop";
+/**
+ * Which soft-modem a profile runs.
+ *
+ * - "ardop"   -- ardopcf, Pat's `ardop` transport.
+ * - "vara-hf" -- XARA (vendor/xara), an open VARA HF 4.9 compatible modem that
+ *                presents VARA's own TCP interface, so Pat drives it through its
+ *                `varahf` transport exactly as it would the real VARA.
+ *
+ * VARA FM and Packet are not offered yet.
+ */
+export type RadioProfileMode = "ardop" | "vara-hf";
+
+export const RADIO_PROFILE_MODES: readonly RadioProfileMode[] = ["ardop", "vara-hf"];
+
+export function isRadioProfileMode(value: unknown): value is RadioProfileMode {
+  return typeof value === "string" && (RADIO_PROFILE_MODES as readonly string[]).includes(value);
+}
+
+/** The operator-facing name of each modem. */
+export const MODE_LABELS: Readonly<Record<RadioProfileMode, string>> = {
+  ardop: "ARDOP",
+  "vara-hf": "VARA HF",
+};
+
+/** VARA HF's three bandwidth settings, in Hz, as `xara --hf` and Pat's varahf `bw=` take them. */
+export const VARA_HF_BANDWIDTHS = [500, 2300, 2750] as const;
+export type VaraHfBandwidth = (typeof VARA_HF_BANDWIDTHS)[number];
+
+/** What Winlink VARA HF gateways overwhelmingly run, and VARA's own default. */
+export const DEFAULT_VARA_HF_BANDWIDTH: VaraHfBandwidth = 2300;
+
+/**
+ * VARA's TCP command port; the data port is always one higher. Fixed rather than
+ * per profile: it is VARA's own default, every VARA client assumes it, and only
+ * one modem runs at a time because each takes the sound card exclusively.
+ */
+export const VARA_COMMAND_PORT = 8300;
+
+/** XARA's own TX drive default, in dB. A profile at full drive (100) lands here. */
+export const XARA_DEFAULT_DRIVE_DB = -5;
+
+/** Drive level 0 is "as quiet as possible", not minus infinity. */
+export const XARA_MIN_DRIVE_DB = -60;
+
+/**
+ * A profile's 0-100 drive level as XARA's --drive-db.
+ *
+ * Anchored so 100 means XARA's own default (-5 dB, headroom it keeps for its
+ * OFDM peaks), the same rule this schema follows for ardopcf: "full drive" is
+ * the modem's own choice, and lower settings scale down from it in amplitude,
+ * as ardopcf's DRIVELEVEL multiplies samples. Here rather than in main so the
+ * profile editor can show the dB value the modem will actually get.
+ */
+export function driveLevelToVaraDb(level: number): number {
+  if (!Number.isFinite(level) || level <= 0) return XARA_MIN_DRIVE_DB;
+  const db = XARA_DEFAULT_DRIVE_DB + 20 * Math.log10(Math.min(level, 100) / 100);
+  return Math.max(XARA_MIN_DRIVE_DB, Math.round(db * 10) / 10);
+}
+
+export function isVaraHfBandwidth(value: unknown): value is VaraHfBandwidth {
+  return typeof value === "number" && (VARA_HF_BANDWIDTHS as readonly number[]).includes(value);
+}
 
 /**
  * A saved audio device choice.
@@ -218,6 +278,8 @@ export interface RadioProfile {
   name: string;
   mode: RadioProfileMode;
   ardop: { hostPort: number };
+  /** VARA HF settings. Always present, so switching a profile's modem back and forth keeps them. */
+  vara: { bandwidth: VaraHfBandwidth };
   /** Hamlib rig control, or null when WL2GO should not touch the VFO or mode. */
   hamlib: HamlibConfig | null;
   /** What to put the radio into before transmitting. See TxMode. */
@@ -271,6 +333,7 @@ export interface RadioProfileInput {
   name: string;
   mode?: RadioProfileMode;
   ardop?: { hostPort?: number };
+  vara?: { bandwidth?: number };
   hamlib?: HamlibConfig | null;
   txMode?: TxMode;
   ptt?: PttConfig;
@@ -463,8 +526,12 @@ export function validateProfile(input: RadioProfileInput): string[] {
   if (!input.name || !input.name.trim()) {
     errors.push("A profile needs a name.");
   }
-  if (input.mode && input.mode !== "ardop") {
-    errors.push(`Unsupported mode "${input.mode}". Only ARDOP is supported.`);
+  if (input.mode !== undefined && !isRadioProfileMode(input.mode)) {
+    errors.push(`Unsupported modem "${String(input.mode)}". Choose ARDOP or VARA HF.`);
+  }
+  const varaBandwidth = input.vara?.bandwidth;
+  if (varaBandwidth !== undefined && !isVaraHfBandwidth(varaBandwidth)) {
+    errors.push(`The VARA HF bandwidth must be one of ${VARA_HF_BANDWIDTHS.join(", ")} Hz.`);
   }
 
   const hostPort = input.ardop?.hostPort;
@@ -504,8 +571,43 @@ export function validateProfile(input: RadioProfileInput): string[] {
   }
 
   errors.push(...validateRigControl(input));
+  if (input.mode === "vara-hf") errors.push(...validateVaraPtt(input.ptt));
 
   return errors;
+}
+
+/**
+ * What XARA can key that ardopcf can, and what it cannot.
+ *
+ * XARA's built-in CAT speaks rig protocols (`--cat icom:PORT:BAUD:ADDR`), not
+ * raw hex strings, so a CAT key/unkey pair only carries over when it is an Icom
+ * CI-V PTT pair -- which is what the preset writes. Anything else would have to
+ * be silently reinterpreted, and a transmitter control must not be guessed at.
+ */
+function validateVaraPtt(ptt: PttConfig | undefined): string[] {
+  if (!ptt || ptt.method !== "cat") return [];
+  const key = normaliseHexCommand(ptt.keyHex);
+  const unkey = normaliseHexCommand(ptt.unkeyHex);
+  if (!key || !unkey) return []; // validatePtt already reports these
+  if (icomCivAddressFromPtt(key, unkey) === null) {
+    return [
+      "VARA HF can key by CAT command only with the Icom CI-V preset. " +
+        'Use an Icom preset, or key "Through rig control" or by serial RTS.',
+    ];
+  }
+  return [];
+}
+
+/**
+ * The CI-V address in an Icom PTT pair as icomPttCommands writes it, or null if
+ * the pair is anything else. Reading it back is how a CAT profile maps onto
+ * XARA's protocol-level `--cat icom:...:ADDR`.
+ */
+export function icomCivAddressFromPtt(keyHex: string, unkeyHex: string): number | null {
+  const m = /^FEFE([0-9A-F]{2})E01C0001FD$/.exec(keyHex);
+  if (!m) return null;
+  const addr = parseInt(m[1]!, 16);
+  return icomPttCommands(addr).unkeyHex === unkeyHex ? addr : null;
 }
 
 /**
@@ -594,8 +696,9 @@ export function materialiseProfile(input: RadioProfileInput, id: string, platfor
   return {
     id,
     name: input.name.trim(),
-    mode: "ardop",
+    mode: isRadioProfileMode(input.mode) ? input.mode : "ardop",
     ardop: { hostPort: asPort(input.ardop?.hostPort, DEFAULT_ARDOP_HOST_PORT) },
+    vara: { bandwidth: parseVaraBandwidth(input.vara?.bandwidth) },
     hamlib: materialiseHamlib(input.hamlib, platform),
     txMode: parseTxMode(input.txMode),
     ptt: materialisePtt(input.ptt, platform),
@@ -713,6 +816,10 @@ function parseHamlib(raw: unknown): HamlibConfig | null {
   };
 }
 
+function parseVaraBandwidth(raw: unknown): VaraHfBandwidth {
+  return isVaraHfBandwidth(raw) ? raw : DEFAULT_VARA_HF_BANDWIDTH;
+}
+
 function parseTxMode(raw: unknown): TxMode {
   return typeof raw === "string" && (TX_MODES as readonly string[]).includes(raw) ? (raw as TxMode) : "auto";
 }
@@ -745,10 +852,11 @@ function parseProfile(raw: unknown, index: number): RadioProfile | null {
   return {
     id: asString(raw["id"], "") || `p-recovered-${index}`,
     name,
-    mode: "ardop",
+    mode: isRadioProfileMode(raw["mode"]) ? raw["mode"] : "ardop",
     ardop: {
       hostPort: asPort(isRecord(raw["ardop"]) ? raw["ardop"]["hostPort"] : undefined, DEFAULT_ARDOP_HOST_PORT),
     },
+    vara: { bandwidth: parseVaraBandwidth(isRecord(raw["vara"]) ? raw["vara"]["bandwidth"] : undefined) },
     hamlib: parseHamlib(raw["hamlib"]),
     txMode: parseTxMode(raw["txMode"]),
     ptt: parsePtt(raw["ptt"]),
@@ -893,25 +1001,33 @@ export function migrate(raw: unknown, platform: string): unknown {
       const v3 = isRecord(v2) ? migrateV2ToV3(v2) : v2;
       const v4 = isRecord(v3) ? migrateV3ToV4(v3) : v3;
       const v5 = isRecord(v4) ? migrateV4ToV5(v4) : v4;
-      return isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
     }
     case 2: {
       const v3 = migrateV2ToV3(raw);
       const v4 = isRecord(v3) ? migrateV3ToV4(v3) : v3;
       const v5 = isRecord(v4) ? migrateV4ToV5(v4) : v4;
-      return isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
     }
     case 3: {
       const v4 = migrateV3ToV4(raw);
       const v5 = isRecord(v4) ? migrateV4ToV5(v4) : v4;
-      return isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
     }
     case 4: {
       const v5 = migrateV4ToV5(raw);
-      return isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
+      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
     }
-    case 5:
-      return migrateV5ToV6(raw);
+    case 5: {
+      const v6 = migrateV5ToV6(raw);
+      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
+    }
+    case 6:
+      return migrateV6ToV7(raw);
     case CONFIG_SCHEMA_VERSION:
       return raw;
     default:
@@ -1095,6 +1211,35 @@ function migrateV5ToV6(raw: Record<string, unknown>): unknown {
     schemaVersion: 6,
     // A value already present -- from a newer build, or a hand-edit -- wins.
     diagnostics: isRecord(raw["diagnostics"]) ? raw["diagnostics"] : defaultDiagnostics(),
+  };
+}
+
+/**
+ * Version 7 adds the VARA HF modem: `mode` can now be "vara-hf", and every
+ * profile carries `vara` settings.
+ *
+ * Every existing profile stays ARDOP, so nothing changes on the air. The bump
+ * exists for the other direction: a schema 6 build reading a VARA profile would
+ * quietly turn it back into an ARDOP one, and the version check is what makes
+ * it refuse and back the file up instead.
+ */
+function migrateV6ToV7(raw: Record<string, unknown>): unknown {
+  const profiles = raw["profiles"];
+  // Left exactly as found, as in every migration before this one.
+  if (!Array.isArray(profiles)) return { ...raw, schemaVersion: 7 };
+
+  return {
+    ...raw,
+    schemaVersion: 7,
+    profiles: profiles.map((entry) => {
+      if (!isRecord(entry)) return entry;
+      return {
+        ...entry,
+        // A value already present -- from a newer build, or a hand-edit -- wins.
+        mode: isRadioProfileMode(entry["mode"]) ? entry["mode"] : "ardop",
+        vara: { bandwidth: parseVaraBandwidth(isRecord(entry["vara"]) ? entry["vara"]["bandwidth"] : undefined) },
+      };
+    }),
   };
 }
 

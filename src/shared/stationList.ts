@@ -8,6 +8,11 @@
 
 import type { RmsStation } from "./ipcContract.ts";
 import { parseRmsUrl, tuningFrequencyKhz, type ArdopBandwidth } from "./ardopUrl.ts";
+import { parseVaraRmsUrl } from "./varaUrl.ts";
+import type { VaraHfBandwidth } from "./configSchema.ts";
+
+/** A row's advertised bandwidth: ARDOP's "2000MAX" style, or VARA HF's "2300". */
+export type StationBandwidth = ArdopBandwidth | `${VaraHfBandwidth}`;
 
 /** One station as the list renders it: every field already a string or a number. */
 export interface StationRow {
@@ -40,7 +45,7 @@ export interface StationRow {
    * inside dialUrl -- the caller has to pass it to the dial, and reading it back
    * out of the string is how it gets dropped.
    */
-  bandwidth: ArdopBandwidth | null;
+  bandwidth: StationBandwidth | null;
 }
 
 export type StationSort = "quality" | "distance" | "callsign" | "frequency";
@@ -71,7 +76,13 @@ export function toStationRow(raw: unknown): StationRow | null {
   const prediction = raw["prediction"];
   const linkQuality = isRecord(prediction) ? asFiniteNumber(prediction["link_quality"]) : null;
 
-  const parsed = typeof raw["url"] === "string" ? parseRmsUrl(raw["url"]) : null;
+  // ARDOP or VARA HF, whichever the row is: the listing is fetched for the
+  // active profile's modem, so a row only ever needs the one that matches.
+  const url = typeof raw["url"] === "string" ? raw["url"] : "";
+  const ardop = url ? parseRmsUrl(url) : null;
+  const vara = url && !ardop ? parseVaraRmsUrl(url) : null;
+  const parsed = ardop ?? vara;
+  const scheme = ardop ? "ardop" : "varahf";
   const tuningKhz = tuningFrequencyKhz(raw as Partial<RmsStation>);
   const bandwidth = parsed?.bandwidth ?? null;
 
@@ -88,7 +99,7 @@ export function toStationRow(raw: unknown): StationRow | null {
     tuningKhz,
     linkQuality,
     // Stripped of freq here, once, so no caller can dial an unsanitised URL.
-    dialUrl: parsed ? `ardop:///${parsed.target}${parsed.bandwidth ? `?bw=${parsed.bandwidth}` : ""}` : null,
+    dialUrl: parsed ? `${scheme}:///${parsed.target}${parsed.bandwidth ? `?bw=${parsed.bandwidth}` : ""}` : null,
     bandwidth,
   };
 }

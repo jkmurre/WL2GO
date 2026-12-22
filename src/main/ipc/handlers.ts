@@ -87,6 +87,7 @@ import type { ComposeWindows } from "../drafts/composeWindows.ts";
 import { isMailBox } from "../mailbox/patMessageMapper.ts";
 import { buildPopupTemplate } from "../contextMenu.ts";
 import type { ArdopProcessManager } from "../ardop/ardopProcessManager.ts";
+import type { XaraProcessManager } from "../vara/xaraProcessManager.ts";
 import type { ArdopConnectionManager } from "../ardop/ardopConnectionManager.ts";
 import type { RigctldProcessManager } from "../rigctl/rigctldProcessManager.ts";
 import { listAudioDevices } from "../audio/audioDeviceService.ts";
@@ -108,6 +109,8 @@ export interface IpcContext {
   getPatManager: () => PatProcessManager | null;
   getPatClient: () => PatApiClient | null;
   getArdopManager: () => ArdopProcessManager | null;
+  /** The VARA HF modem. Optional so tests that predate it need not supply one. */
+  getXaraManager?: () => XaraProcessManager | null;
   getArdopConnection: () => ArdopConnectionManager | null;
   getRigctldManager: () => RigctldProcessManager | null;
   getConfigService: () => ConfigService;
@@ -424,7 +427,12 @@ export function registerIpcHandlers(ctx: IpcContext): void {
   handle("ardop:resetModem", async (): Promise<ResetModemResult> => {
     const manager = ctx.getArdopManager();
     if (!manager) throw new Error("The modem is not available.");
-    return manager.resetModem();
+    // Both modems: "Reset modem" is the operator's way out of a port held by a
+    // wedged or leftover modem, and they cannot be expected to know which.
+    const xara = ctx.getXaraManager?.() ?? null;
+    const results = [await manager.resetModem(), ...(xara ? [await xara.resetModem()] : [])];
+    const failed = results.find((r) => !r.ok);
+    return failed ?? results[0]!;
   });
 
   handle("ardop:channelDecision", async (_event, input: ChannelDecisionRequest): Promise<void> => {
@@ -441,7 +449,9 @@ export function registerIpcHandlers(ctx: IpcContext): void {
     const ardop = ctx.getArdopManager();
     const rigctld = ctx.getRigctldManager();
 
+    const xara = ctx.getXaraManager?.() ?? null;
     if (ardop) await ardop.inspect();
+    if (xara) await xara.inspect();
     if (rigctld) await rigctld.inspect();
 
     return runSystemCheck({
@@ -452,10 +462,11 @@ export function registerIpcHandlers(ctx: IpcContext): void {
         return client.getStatus();
       },
       ardopState: ardop?.getState() ?? idleArdopState(),
+      ...(xara ? { xaraState: xara.getState() } : {}),
       // Same guard as audio:testDevices, for the same reason: starting a second
       // modem during a session cannot work, and reporting that as a failure
       // would put a red row on the health screen for a healthy busy modem.
-      modemInUse: ardop?.isRunning() === true,
+      modemInUse: ardop?.isRunning() === true || xara?.isRunning() === true,
       runModemSelfTest: async () => {
         if (!ardop) throw new Error("ARDOP manager not initialised");
         await ardop.selfTest();

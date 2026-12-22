@@ -39,6 +39,11 @@ export interface PatIdentity {
    */
   ardopAddr: string;
   /**
+   * Where Pat should look for the VARA HF modem (XARA), as "host:port".
+   * Read at startup like ardopAddr, so it is part of the fingerprint too.
+   */
+  varaAddr: string;
+  /**
    * The rigctld address Pat should drive the radio through, or null for none.
    *
    * Owned because it is what makes Pat able to tune and to key. Pat opens every
@@ -87,6 +92,9 @@ export const PASSWORD_FIELD = "secure_login_password";
  */
 export const WL2GO_RIG_NAME = "wl2go";
 
+/** What Pat's varahf.bandwidth is always written as. See mergePatConfig. */
+export const VARA_PAT_DEFAULT_BANDWIDTH = 2300;
+
 export interface MergeResult {
   config: PatConfig;
   /** False when the file already says exactly this, so nothing need be written. */
@@ -128,6 +136,22 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
     // why ardopcf is given no PTT arguments of its own.
     ptt_ctrl: identity.rigAddr !== null,
   };
+  // The VARA HF section, merged the same way. Two deliberate differences from
+  // ardop:
+  //   ptt_ctrl is always false. XARA keys the radio itself (--ptt rigctld,
+  //            rts or cat), so letting Pat key too on XARA's "PTT ON" would
+  //            make two writers for one transmitter.
+  //   bandwidth is VARA's own default, fixed. Pat sends it once when it
+  //            opens the modem; the bandwidth that matters is the bw= on
+  //            every dial URL, which WL2GO always sets. Tying this field to
+  //            the profile would only restart Pat whenever it changed.
+  const varahf = {
+    ...asRecord(current["varahf"]),
+    addr: identity.varaAddr,
+    bandwidth: VARA_PAT_DEFAULT_BANDWIDTH,
+    rig: identity.rigAddr ? WL2GO_RIG_NAME : "",
+    ptt_ctrl: false,
+  };
   const prediction = { ...asRecord(current["prediction"]), engine: identity.predictionEngine };
 
   const merged: PatConfig = {
@@ -137,6 +161,7 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
     version_reporting_disabled: identity.versionReportingDisabled,
     hamlib_rigs: rigs,
     ardop,
+    varahf,
     prediction,
   };
 
@@ -148,6 +173,7 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
 
   const currentArdop = asRecord(current["ardop"]);
   const currentRig = asRecord(asRecord(current["hamlib_rigs"])[WL2GO_RIG_NAME]);
+  const currentVara = asRecord(current["varahf"]);
 
   const changed =
     current["mycall"] !== identity.mycall ||
@@ -156,6 +182,10 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
     currentArdop["addr"] !== identity.ardopAddr ||
     currentArdop["rig"] !== ardop.rig ||
     currentArdop["ptt_ctrl"] !== ardop.ptt_ctrl ||
+    currentVara["addr"] !== varahf.addr ||
+    currentVara["bandwidth"] !== varahf.bandwidth ||
+    currentVara["rig"] !== varahf.rig ||
+    currentVara["ptt_ctrl"] !== varahf.ptt_ctrl ||
     (currentRig["address"] ?? null) !== identity.rigAddr ||
     asRecord(current["prediction"])["engine"] !== identity.predictionEngine ||
     current[PASSWORD_FIELD] !== "";

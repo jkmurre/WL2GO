@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useHybridNetwork } from "../../hooks/useHybridNetwork.ts";
 import { useStations } from "../../hooks/useStations.ts";
+import { MODE_LABELS, type RadioProfileMode } from "../../../shared/configSchema.ts";
 import { isHybridStation, radioOnlyProblem } from "../../../shared/hybridNetwork.ts";
 import {
   describeBearing,
@@ -26,6 +27,8 @@ export interface StationBrowserProps {
   onRadioOnlyChange: (value: boolean) => void;
   /** The operator's callsign, for the Radio-Only SSID check. */
   myCallsign: string;
+  /** The active profile's modem; decides which gateways are listed. */
+  mode?: RadioProfileMode;
 }
 
 function shortDate(iso: string): string {
@@ -62,8 +65,10 @@ export function StationBrowser({
   radioOnly,
   onRadioOnlyChange,
   myCallsign,
+  mode = "ardop",
 }: StationBrowserProps) {
-  const stations = useStations(true);
+  const stations = useStations(true, mode);
+  const modeLabel = MODE_LABELS[mode];
   const network = useHybridNetwork(true);
   const [selected, setSelected] = useState<string | null>(null);
   // Off by default, and only offered in Radio-Only: the browser lists every
@@ -190,7 +195,7 @@ export function StationBrowser({
         <div className="station-list" role="listbox" aria-label="Stations">
           {rows.length === 0 && !stations.loading ? (
             <div className="empty-state">
-              {stations.rows.length ? "No hybrid stations are in this list." : "No ARDOP stations were found."}
+              {stations.rows.length ? "No hybrid stations are in this list." : `No ${modeLabel} stations were found.`}
             </div>
           ) : null}
 
@@ -215,7 +220,7 @@ export function StationBrowser({
             disabled={!chosen?.dialUrl || ssidProblem !== null}
             title={
               chosen && !chosen.dialUrl
-                ? "This station cannot be called with ARDOP."
+                ? `This station cannot be called with ${modeLabel}.`
                 : ssidProblem
                   ? "Radio-Only does not work with an SSID callsign."
                   : chosen && tunesRadio && chosen.tuningKhz !== null

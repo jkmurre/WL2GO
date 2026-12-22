@@ -11,6 +11,7 @@ function profile(over: Partial<RadioProfile> = {}): RadioProfile {
     name: "7300Mk2",
     mode: "ardop",
     ardop: { hostPort: 8515 },
+    vara: { bandwidth: 2300 },
     hamlib: RIG,
     txMode: "auto",
     ptt: { method: "rigctld", port: null, baud: 19200, keyHex: "", unkeyHex: "" },

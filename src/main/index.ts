@@ -15,6 +15,8 @@ import { ComposeService } from "./drafts/composeService.ts";
 import { ComposeWindows, type ComposeWindowHandle } from "./drafts/composeWindows.ts";
 import { loopbackAddr } from "./util/loopback.ts";
 import { ArdopProcessManager } from "./ardop/ardopProcessManager.ts";
+import { XaraProcessManager } from "./vara/xaraProcessManager.ts";
+import { VARA_COMMAND_PORT } from "../shared/configSchema.ts";
 import { ModemActivityTracker } from "./ardop/modemActivity.ts";
 import { FinalIdWatcher } from "./ardop/finalIdWatcher.ts";
 import { ArdopConnectionManager } from "./ardop/ardopConnectionManager.ts";
@@ -72,6 +74,7 @@ let mainWindow: BrowserWindow | null = null;
 let patManager: PatProcessManager | null = null;
 let patClient: PatApiClient | null = null;
 let ardopManager: ArdopProcessManager | null = null;
+let xaraManager: XaraProcessManager | null = null;
 let ardopConnection: ArdopConnectionManager | null = null;
 let rigctldManager: RigctldProcessManager | null = null;
 /** The resident rigctld Pat and WL2GO share while a rig profile is active. */
@@ -465,6 +468,21 @@ function createArdopManager(resourcesBinDir: string): ArdopProcessManager {
   return manager;
 }
 
+/**
+ * The VARA HF modem. Like ardopcf it is built here and started only for a
+ * session, for the same reasons. Its console is logged but not fed to the
+ * TX/RX activity lights, which parse ardopcf's own log lines.
+ */
+function createXaraManager(resourcesBinDir: string): XaraProcessManager {
+  const manager = new XaraProcessManager({
+    resourcesBinDir,
+    commandPort: VARA_COMMAND_PORT,
+    createLogStream: () => subprocessLogStream("xara"),
+  });
+  subprocesses.push(manager);
+  return manager;
+}
+
 function broadcastRigctldState(state: RigctldProcessState): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("rigctl:stateChanged", state);
@@ -681,6 +699,9 @@ function desiredIdentity(): DesiredIdentity {
     // would bounce Pat on every profile switch. A profile that wants a
     // different host port is handled by the fingerprint noticing the change.
     ardopAddr: loopbackAddr(ARDOP_HOST_PORT),
+    // Fixed for the same reason, and always written even for an ARDOP-only
+    // operator: a profile switched to VARA HF must not need a Pat restart.
+    varaAddr: loopbackAddr(VARA_COMMAND_PORT),
     // Where Pat should drive the radio, or null when the active profile has no
     // rig. Unlike the modem address this DOES come from the profile: it is the
     // profile that decides whether there is a radio to control at all, and the
@@ -915,6 +936,7 @@ app.whenReady().then(() => {
   });
 
   ardopManager = createArdopManager(paths.resourcesBin);
+  xaraManager = createXaraManager(paths.resourcesBin);
   rigctldManager = createRigctldManager(paths.resourcesBin);
   rigControl = createRigControl(paths.resourcesBin);
   tuningSession = createTuningSession(paths.resourcesBin);
@@ -927,6 +949,9 @@ app.whenReady().then(() => {
     getProfile: () => configService?.activeProfile() ?? null,
     listAudioDevices: () => listAudioDevices(paths.resourcesBin),
     getModem: () => ardopManager,
+    getVaraModem: () => xaraManager,
+    // Where XARA keys the radio when the profile keys through rig control.
+    getRigctldAddr: () => rigControl?.address() ?? null,
     getSession: () => connectionManager,
     // Null when the active profile has no rig, which is a supported setup and
     // exactly what every session did before rig control existed.
@@ -971,6 +996,7 @@ app.whenReady().then(() => {
     getPatManager: () => patManager,
     getPatClient: () => patClient,
     getArdopManager: () => ardopManager,
+    getXaraManager: () => xaraManager,
     getArdopConnection: () => ardopConnection,
     getRigctldManager: () => rigctldManager,
     getConfigService: () => {

@@ -12,6 +12,13 @@ import { txModeLabel } from "./rigModes.ts";
  * is exactly the thing to keep testable.
  */
 export function describeProfile(profile: RadioProfile): string {
+  // Named only for VARA: ARDOP was the only modem for long enough that an
+  // unprefixed summary already means it, and every existing profile is one.
+  const summary = describeConnection(profile);
+  return profile.mode === "vara-hf" ? `VARA HF ${profile.vara.bandwidth} Hz · ${summary}` : summary;
+}
+
+function describeConnection(profile: RadioProfile): string {
   if (profile.interface.type === "lan") {
     const { host, controlPort } = profile.interface.lan;
     // Only the control port is shown. All three are stored and all three are

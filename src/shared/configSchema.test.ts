@@ -7,6 +7,8 @@ import {
   DEFAULT_ICOM_CIV_PORT,
   defaultConfig,
   defaultPtt,
+  driveLevelToVaraDb,
+  icomCivAddressFromPtt,
   IC7300_CIV_ADDRESS,
   IC7300MK2_CIV_ADDRESS,
   icomPttCommands,
@@ -617,8 +619,10 @@ describe("migrate to schema 5", () => {
   it("leaves everything else in the profile exactly as it was", () => {
     const before = v4();
     const after = profilesOf(migrate(before, "darwin"))[0];
-    const { txMode: _tx, ...rest } = after;
+    // vara is v7's addition.
+    const { txMode: _tx, vara: _vara, ...rest } = after;
     void _tx;
+    void _vara;
     assert.deepEqual(rest, before.profiles[0]);
   });
 
@@ -663,7 +667,7 @@ describe("migrate to schema 6", () => {
       string,
       unknown
     >;
-    assert.equal(migrated["schemaVersion"], 6);
+    assert.equal(migrated["schemaVersion"], CONFIG_SCHEMA_VERSION);
     assert.deepEqual(migrated["diagnostics"], { recordRxAudio: false });
   });
 
@@ -747,9 +751,10 @@ describe("migrate to schema 4", () => {
     const before = v3();
     const after = profilesOf(migrate(before, "darwin"))[0];
     // hamlib and txMode are v5's additions; hamlib was already present as null.
-    const { driveLevel: _drive, txMode: _tx, ...rest } = after;
+    const { driveLevel: _drive, txMode: _tx, vara: _vara, ...rest } = after;
     void _drive;
     void _tx;
+    void _vara;
     assert.deepEqual(rest, before.profiles[0]);
   });
 
@@ -957,5 +962,71 @@ describe("migrate", () => {
     const input = { schemaVersion: CONFIG_SCHEMA_VERSION + 5, profiles: [] };
     assert.equal(migrate(input, "darwin"), input);
     assert.equal(isFromFuture(input), true);
+  });
+});
+
+describe("VARA HF profiles (schema 7)", () => {
+  it("saves and reads back a VARA HF profile", () => {
+    const input: RadioProfileInput = { ...USB_PROFILE, mode: "vara-hf", vara: { bandwidth: 500 } };
+    assert.deepEqual(validateProfile(input), []);
+    const profile = materialiseProfile(input, "p1");
+    assert.equal(profile.mode, "vara-hf");
+    assert.equal(profile.vara.bandwidth, 500);
+    const { config } = parseConfig({ schemaVersion: CONFIG_SCHEMA_VERSION, profiles: [profile] });
+    assert.equal(config.profiles[0]?.mode, "vara-hf");
+    assert.equal(config.profiles[0]?.vara.bandwidth, 500);
+  });
+
+  it("keeps every existing profile on ARDOP through migration", () => {
+    const migrated = migrate(
+      { schemaVersion: 6, profiles: [{ name: "Old", mode: "ardop", ardop: { hostPort: 8515 } }] },
+      "darwin",
+    ) as { schemaVersion: number; profiles: Record<string, unknown>[] };
+    assert.equal(migrated.schemaVersion, 7);
+    assert.equal(migrated.profiles[0]?.["mode"], "ardop");
+    assert.deepEqual(migrated.profiles[0]?.["vara"], { bandwidth: 2300 });
+  });
+
+  it("refuses a modem or bandwidth it does not know", () => {
+    assert.match(
+      validateProfile({ ...USB_PROFILE, mode: "pactor" as never }).join(" "),
+      /Unsupported modem "pactor"/,
+    );
+    assert.match(
+      validateProfile({ ...USB_PROFILE, mode: "vara-hf", vara: { bandwidth: 2000 } }).join(" "),
+      /VARA HF bandwidth/,
+    );
+  });
+
+  it("reads an unknown stored mode or bandwidth back as the safe default", () => {
+    const { config } = parseConfig({
+      schemaVersion: CONFIG_SCHEMA_VERSION,
+      profiles: [{ name: "Odd", mode: "packet", vara: { bandwidth: 9999 } }],
+    });
+    assert.equal(config.profiles[0]?.mode, "ardop");
+    assert.equal(config.profiles[0]?.vara.bandwidth, 2300);
+  });
+
+  it("allows CAT keying for VARA only as the Icom CI-V preset", () => {
+    const preset = { method: "cat" as const, port: "/dev/cu.x", baud: 19200, ...icomPttCommands(IC7300MK2_CIV_ADDRESS) };
+    assert.deepEqual(validateProfile({ ...USB_PROFILE, mode: "vara-hf", ptt: preset }), []);
+    const raw = { ...preset, keyHex: "AA", unkeyHex: "BB" };
+    assert.match(validateProfile({ ...USB_PROFILE, mode: "vara-hf", ptt: raw }).join(" "), /Icom CI-V preset/);
+    // ARDOP still takes any hex.
+    assert.deepEqual(validateProfile({ ...USB_PROFILE, mode: "ardop", ptt: raw }), []);
+  });
+
+  it("reads the CI-V address back out of a preset pair, and nothing else", () => {
+    const { keyHex, unkeyHex } = icomPttCommands(IC7300_CIV_ADDRESS);
+    assert.equal(icomCivAddressFromPtt(keyHex, unkeyHex), IC7300_CIV_ADDRESS);
+    assert.equal(icomCivAddressFromPtt(keyHex, "FEFE96E01C0000FD"), null, "mismatched pair");
+    assert.equal(icomCivAddressFromPtt("AA", "BB"), null);
+  });
+
+  it("maps drive level onto XARA's dB scale, anchored at XARA's own default", () => {
+    assert.equal(driveLevelToVaraDb(100), -5);
+    assert.equal(driveLevelToVaraDb(50), -11);
+    assert.equal(driveLevelToVaraDb(10), -25);
+    assert.equal(driveLevelToVaraDb(0), -60);
   });
 });

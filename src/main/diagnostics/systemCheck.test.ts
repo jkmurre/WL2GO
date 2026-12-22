@@ -447,6 +447,7 @@ describe("runSystemCheck: rig control and devices", () => {
               name: "IC-7300",
               mode: "ardop",
               ardop: { hostPort: 8515 },
+              vara: { bandwidth: 2300 },
               hamlib: null,
               txMode: "auto",
               ptt: defaultPtt(),
