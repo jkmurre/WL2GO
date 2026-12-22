@@ -10,19 +10,27 @@ import {
   driveLevelToVaraDb,
   icomCivAddressFromPtt,
   VARA_COMMAND_PORT,
+  VARA_UI_PORT,
   type PttConfig,
+  type VaraFmWidth,
   type VaraHfBandwidth,
 } from "../../shared/configSchema.ts";
 import { parseXaraDeviceList, type XaraDeviceList } from "./xaraDevices.ts";
+import { XaraTelemetryClient, type XaraStatus } from "./xaraTelemetry.ts";
 
 /**
- * XARA, the VARA HF modem (vendor/xara). The counterpart of
+ * XARA, the VARA HF and VARA FM modem (vendor/xara). The counterpart of
  * ArdopProcessManager and deliberately the same shape: built once at launch,
  * configured and started per session, always stopped afterwards, because it
  * too takes the sound card exclusively.
  *
  * It presents VARA's own TCP interface -- command port 8300, data port 8301 --
- * so Pat drives it with its stock `varahf` transport.
+ * so Pat drives it with its stock `varahf` or `varafm` transport.
+ *
+ * It also serves a READ-ONLY telemetry stream on a third port (--ui-port,
+ * never --ui-control), which this manager follows for as long as XARA runs:
+ * the status lights, the clear-channel check and the tuning meter all read
+ * it, because the command port is Pat's alone. See xaraTelemetry.ts.
  */
 
 /** The serial rates XARA's built-in CAT accepts (crates/xara/src/serial.rs BAUDS). */
@@ -30,7 +38,10 @@ export const XARA_CAT_BAUDS: readonly number[] = [1200, 4800, 9600, 19200, 38400
 
 export interface XaraRuntimeConfig {
   callsign: string;
+  /** VARA HF's bandwidth. Ignored when fmWidth is set. */
   bandwidth: VaraHfBandwidth;
+  /** Set for VARA FM: runs `--fm narrow|wide` instead of `--hf`. */
+  fmWidth?: VaraFmWidth | null;
   /** CoreAudio device UID (see xaraDevices.ts), or "default" for capture. */
   captureDevice: string;
   playbackDevice: string;
@@ -46,6 +57,8 @@ export interface XaraProcessOptions {
   resourcesBinDir: string;
   /** Command port; data is always one higher. Default VARA_COMMAND_PORT. */
   commandPort?: number;
+  /** The read-only telemetry port. Default VARA_UI_PORT. */
+  uiPort?: number;
   createLogStream?: () => Writable;
   onStateChange?: (state: ArdopProcessState) => void;
   onOutput?: (chunk: string) => void;
@@ -82,10 +95,10 @@ export function xaraPttArgs(ptt: PttConfig, rigctldAddr: string | null | undefin
       if (!ptt.port) throw new Error("PTT by CAT command needs a serial port.");
       const addr = icomCivAddressFromPtt(ptt.keyHex, ptt.unkeyHex);
       if (addr === null) {
-        throw new Error("VARA HF can key by CAT command only with the Icom CI-V preset.");
+        throw new Error("VARA can key by CAT command only with the Icom CI-V preset.");
       }
       if (!XARA_CAT_BAUDS.includes(ptt.baud)) {
-        throw new Error(`VARA HF's CAT keying cannot use ${ptt.baud} baud. Use one of ${XARA_CAT_BAUDS.join(", ")}.`);
+        throw new Error(`VARA's CAT keying cannot use ${ptt.baud} baud. Use one of ${XARA_CAT_BAUDS.join(", ")}.`);
       }
       const hex = addr.toString(16).toUpperCase().padStart(2, "0");
       return ["--ptt", `cat:icom:${ptt.port}:${ptt.baud}:${hex}`];
@@ -93,8 +106,19 @@ export function xaraPttArgs(ptt: PttConfig, rigctldAddr: string | null | undefin
   }
 }
 
+/** What a telemetry subscriber hears. Every field optional. */
+export interface XaraTelemetryListener {
+  onStatus?: (status: XaraStatus) => void;
+  onTrace?: (text: string) => void;
+  /** The stream was refused or failed; the subscriber should stop relying on it. */
+  onUnavailable?: (reason: string) => void;
+}
+
 export class XaraProcessManager {
   private readonly opts: XaraProcessOptions;
+  private telemetry: XaraTelemetryClient | null = null;
+  private telemetryRefusal: string | null = null;
+  private readonly listeners = new Set<XaraTelemetryListener>();
   private proc: ChildProcess | null = null;
   private logStream: Writable | null = null;
   private state: SubprocessState = "idle";
@@ -109,6 +133,30 @@ export class XaraProcessManager {
 
   get commandPort(): number {
     return this.opts.commandPort ?? VARA_COMMAND_PORT;
+  }
+
+  get uiPort(): number {
+    return this.opts.uiPort ?? VARA_UI_PORT;
+  }
+
+  /**
+   * Follows the telemetry stream. Returns the unsubscribe. Subscribing before
+   * start() is fine and normal: the listener hears the modem from its first
+   * status onwards, and keeps hearing it across restarts.
+   */
+  subscribe(listener: XaraTelemetryListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /** The latest status, or null while none has arrived (or the modem is down). */
+  latestStatus(): XaraStatus | null {
+    return this.telemetry?.status ?? null;
+  }
+
+  /** Why telemetry is off for this run, or null when it is fine. */
+  telemetryUnavailable(): string | null {
+    return this.telemetryRefusal;
   }
 
   get binaryPath(): string {
@@ -166,8 +214,7 @@ export class XaraProcessManager {
       "/dev/null",
       "--call",
       rt.callsign,
-      "--hf",
-      String(rt.bandwidth),
+      ...(rt.fmWidth ? ["--fm", rt.fmWidth] : ["--hf", String(rt.bandwidth)]),
       "--audio",
       "coreaudio",
       "--capture",
@@ -181,6 +228,13 @@ export class XaraProcessManager {
       String(this.commandPort),
       "--kiss-port",
       "off",
+      // Telemetry, read-only. --ui-control is NEVER passed: without it XARA
+      // issues no token and refuses every control, so this port cannot key
+      // the radio or change a setting. Loopback, like the command port.
+      "--ui-port",
+      String(this.uiPort),
+      "--ui-addr",
+      LOOPBACK_HOST,
       // Required for XARA to open a real sound card for transmit at all; it
       // refuses non-virtual playback without it.
       "--radio",
@@ -239,9 +293,13 @@ export class XaraProcessManager {
     // Before spawning, for the reason ArdopProcessManager.start gives: an
     // orphan on the port would satisfy the readiness poll and Pat would dial
     // through a modem on another profile's sound card.
-    if (!(await isPortFree(this.commandPort)) || !(await isPortFree(this.commandPort + 1))) {
+    if (
+      !(await isPortFree(this.commandPort)) ||
+      !(await isPortFree(this.commandPort + 1)) ||
+      !(await isPortFree(this.uiPort))
+    ) {
       const msg =
-        `Something is already listening on port ${this.commandPort} or ${this.commandPort + 1}, so the VARA modem ` +
+        `Something is already listening on port ${this.commandPort}, ${this.commandPort + 1} or ${this.uiPort}, so the VARA modem ` +
         `cannot start. Quit any other VARA software, or use "Reset modem" to clear one left by WL2GO.`;
       this.setState("failed", msg);
       throw new Error(msg);
@@ -278,6 +336,12 @@ export class XaraProcessManager {
       this.exitInfo = `exited with code=${code} signal=${signal}`;
       this.logStream?.write(`\n[xaraProcessManager] ${this.exitInfo}\n`);
       this.proc = null;
+      // A modem that died on its own takes its stream with it; without this
+      // the client would retry a dead port for the rest of the app's life.
+      this.stopTelemetry();
+      // And says so: subscribers (the status lights) reset on a state change,
+      // and a crashed modem is neither keyed nor receiving.
+      if (this.state === "running") this.setState("failed", `xara ${this.exitInfo}`);
     });
 
     try {
@@ -298,10 +362,43 @@ export class XaraProcessManager {
       throw new Error(reason);
     }
 
+    this.startTelemetry();
     this.setState("running");
   }
 
+  private startTelemetry(): void {
+    this.telemetryRefusal = null;
+    const each = (fn: (l: XaraTelemetryListener) => void) => {
+      for (const l of this.listeners) {
+        try {
+          fn(l);
+        } catch {
+          // One bad listener must not starve the others of a PTT edge.
+        }
+      }
+    };
+    const client = new XaraTelemetryClient({
+      port: this.uiPort,
+      onStatus: (status) => each((l) => l.onStatus?.(status)),
+      onTrace: (text) => each((l) => l.onTrace?.(text)),
+      onRefused: (reason) => {
+        this.telemetryRefusal = reason;
+        this.logStream?.write(`[xaraProcessManager] telemetry off: ${reason}\n`);
+        each((l) => l.onUnavailable?.(reason));
+      },
+      onError: (message) => this.logStream?.write(`[xaraProcessManager] ${message}\n`),
+    });
+    this.telemetry = client;
+    client.connect();
+  }
+
+  private stopTelemetry(): void {
+    this.telemetry?.close();
+    this.telemetry = null;
+  }
+
   async stop(timeoutMs = 4000): Promise<void> {
+    this.stopTelemetry();
     const proc = this.proc;
     if (!proc) {
       if (this.state !== "failed") this.setState("stopped");
@@ -336,7 +433,11 @@ export class XaraProcessManager {
       await this.stop(0);
     }
     for (let attempt = 0; attempt < 20; attempt++) {
-      if ((await isPortFree(this.commandPort)) && (await isPortFree(this.commandPort + 1))) {
+      if (
+        (await isPortFree(this.commandPort)) &&
+        (await isPortFree(this.commandPort + 1)) &&
+        (await isPortFree(this.uiPort))
+      ) {
         this.setState("idle");
         return {
           ok: true,

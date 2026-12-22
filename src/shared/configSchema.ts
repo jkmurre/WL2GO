@@ -10,7 +10,7 @@
 // store (see src/main/config/secretStore.ts), which means this type structurally
 // cannot leak one to the renderer.
 
-export const CONFIG_SCHEMA_VERSION = 7;
+export const CONFIG_SCHEMA_VERSION = 8;
 
 /** ardopcf's default TCP command port; the data port is always one higher. */
 export const DEFAULT_ARDOP_HOST_PORT = 8515;
@@ -67,12 +67,19 @@ export interface StationIdentity {
  * - "vara-hf" -- XARA (vendor/xara), an open VARA HF 4.9 compatible modem that
  *                presents VARA's own TCP interface, so Pat drives it through its
  *                `varahf` transport exactly as it would the real VARA.
+ * - "vara-fm" -- the same XARA binary run as VARA FM 4.4 (`--fm narrow|wide`),
+ *                driven by Pat's `varafm` transport.
  *
- * VARA FM and Packet are not offered yet.
+ * Packet is not offered yet.
  */
-export type RadioProfileMode = "ardop" | "vara-hf";
+export type RadioProfileMode = "ardop" | "vara-hf" | "vara-fm";
 
-export const RADIO_PROFILE_MODES: readonly RadioProfileMode[] = ["ardop", "vara-hf"];
+export const RADIO_PROFILE_MODES: readonly RadioProfileMode[] = ["ardop", "vara-hf", "vara-fm"];
+
+/** True for either VARA modem, both of which are XARA. */
+export function isVaraMode(mode: RadioProfileMode): mode is "vara-hf" | "vara-fm" {
+  return mode === "vara-hf" || mode === "vara-fm";
+}
 
 export function isRadioProfileMode(value: unknown): value is RadioProfileMode {
   return typeof value === "string" && (RADIO_PROFILE_MODES as readonly string[]).includes(value);
@@ -82,7 +89,20 @@ export function isRadioProfileMode(value: unknown): value is RadioProfileMode {
 export const MODE_LABELS: Readonly<Record<RadioProfileMode, string>> = {
   ardop: "ARDOP",
   "vara-hf": "VARA HF",
+  "vara-fm": "VARA FM",
 };
+
+/**
+ * VARA FM's two widths. Narrow works through any FM radio's ordinary audio;
+ * Wide needs a flat 9600-baud data port, and talks only to Wide gateways.
+ */
+export const VARA_FM_WIDTHS = ["narrow", "wide"] as const;
+export type VaraFmWidth = (typeof VARA_FM_WIDTHS)[number];
+export const DEFAULT_VARA_FM_WIDTH: VaraFmWidth = "narrow";
+
+export function isVaraFmWidth(value: unknown): value is VaraFmWidth {
+  return typeof value === "string" && (VARA_FM_WIDTHS as readonly string[]).includes(value);
+}
 
 /** VARA HF's three bandwidth settings, in Hz, as `xara --hf` and Pat's varahf `bw=` take them. */
 export const VARA_HF_BANDWIDTHS = [500, 2300, 2750] as const;
@@ -98,11 +118,29 @@ export const DEFAULT_VARA_HF_BANDWIDTH: VaraHfBandwidth = 2300;
  */
 export const VARA_COMMAND_PORT = 8300;
 
+/**
+ * XARA's read-only telemetry (`--ui-port`, never `--ui-control`): the status
+ * lights, the clear-channel check and the session stage read it, because Pat
+ * holds the command port and XARA refuses a second client there.
+ */
+export const VARA_UI_PORT = 8302;
+
 /** XARA's own TX drive default, in dB. A profile at full drive (100) lands here. */
 export const XARA_DEFAULT_DRIVE_DB = -5;
 
-/** Drive level 0 is "as quiet as possible", not minus infinity. */
-export const XARA_MIN_DRIVE_DB = -60;
+/**
+ * Drive level 0 is "as quiet as possible", not minus infinity. -30 dB because
+ * it is the floor of XARA's DRIVELEVEL and TUNE host commands
+ * (xara-host DRIVE_MIN_DB): the tuning window sets drive through those, and
+ * the value tuned there must be the value a session then runs at.
+ */
+export const XARA_MIN_DRIVE_DB = -30;
+
+/**
+ * How long the tuning window's VARA tune tone runs before WL2GO stops it.
+ * XARA's own host limit (60 s, tnc.rs HOST_TUNE_LIMIT) stays as the backstop.
+ */
+export const VARA_TUNE_SECONDS = 10;
 
 /**
  * A profile's 0-100 drive level as XARA's --drive-db.
@@ -112,11 +150,14 @@ export const XARA_MIN_DRIVE_DB = -60;
  * the modem's own choice, and lower settings scale down from it in amplitude,
  * as ardopcf's DRIVELEVEL multiplies samples. Here rather than in main so the
  * profile editor can show the dB value the modem will actually get.
+ *
+ * Whole dB, because XARA's host commands round to whole dB: a session run at
+ * -10.5 after tuning at -10 would not be the drive the operator set.
  */
 export function driveLevelToVaraDb(level: number): number {
   if (!Number.isFinite(level) || level <= 0) return XARA_MIN_DRIVE_DB;
   const db = XARA_DEFAULT_DRIVE_DB + 20 * Math.log10(Math.min(level, 100) / 100);
-  return Math.max(XARA_MIN_DRIVE_DB, Math.round(db * 10) / 10);
+  return Math.max(XARA_MIN_DRIVE_DB, Math.round(db));
 }
 
 export function isVaraHfBandwidth(value: unknown): value is VaraHfBandwidth {
@@ -249,10 +290,22 @@ export interface PttConfig {
  * into the modulator. The explicit choices exist because this is a transmitter
  * setting and an operator working a band plan or a non-standard gateway has to
  * be able to overrule us.
+ *
+ * On a VARA FM profile "auto" means FM-DATA instead, for the same reason, and
+ * only the FM choices apply: an HF sideband on a VHF FM channel transmits
+ * nothing a gateway can hear (see txModesFor).
  */
-export type TxMode = "auto" | "usb" | "usb-data" | "lsb" | "lsb-data";
+export type TxMode = "auto" | "usb" | "usb-data" | "lsb" | "lsb-data" | "fm" | "fm-data";
 
-export const TX_MODES: readonly TxMode[] = ["auto", "usb", "usb-data", "lsb", "lsb-data"];
+export const TX_MODES: readonly TxMode[] = ["auto", "usb", "usb-data", "lsb", "lsb-data", "fm", "fm-data"];
+
+const FM_TX_MODES: readonly TxMode[] = ["auto", "fm-data", "fm"];
+const HF_TX_MODES: readonly TxMode[] = ["auto", "usb", "usb-data", "lsb", "lsb-data"];
+
+/** The transmit modes that make sense for a modem: FM for VARA FM, sidebands otherwise. */
+export function txModesFor(mode: RadioProfileMode): readonly TxMode[] {
+  return mode === "vara-fm" ? FM_TX_MODES : HF_TX_MODES;
+}
 
 /**
  * Hamlib rig control for one profile, or null for none.
@@ -279,7 +332,8 @@ export interface RadioProfile {
   mode: RadioProfileMode;
   ardop: { hostPort: number };
   /** VARA HF settings. Always present, so switching a profile's modem back and forth keeps them. */
-  vara: { bandwidth: VaraHfBandwidth };
+  /** XARA's settings: `bandwidth` for VARA HF, `fmWidth` for VARA FM. Both always present. */
+  vara: { bandwidth: VaraHfBandwidth; fmWidth: VaraFmWidth };
   /** Hamlib rig control, or null when WL2GO should not touch the VFO or mode. */
   hamlib: HamlibConfig | null;
   /** What to put the radio into before transmitting. See TxMode. */
@@ -333,7 +387,7 @@ export interface RadioProfileInput {
   name: string;
   mode?: RadioProfileMode;
   ardop?: { hostPort?: number };
-  vara?: { bandwidth?: number };
+  vara?: { bandwidth?: number; fmWidth?: string };
   hamlib?: HamlibConfig | null;
   txMode?: TxMode;
   ptt?: PttConfig;
@@ -527,11 +581,25 @@ export function validateProfile(input: RadioProfileInput): string[] {
     errors.push("A profile needs a name.");
   }
   if (input.mode !== undefined && !isRadioProfileMode(input.mode)) {
-    errors.push(`Unsupported modem "${String(input.mode)}". Choose ARDOP or VARA HF.`);
+    errors.push(`Unsupported modem "${String(input.mode)}". Choose ARDOP, VARA HF or VARA FM.`);
   }
   const varaBandwidth = input.vara?.bandwidth;
   if (varaBandwidth !== undefined && !isVaraHfBandwidth(varaBandwidth)) {
     errors.push(`The VARA HF bandwidth must be one of ${VARA_HF_BANDWIDTHS.join(", ")} Hz.`);
+  }
+  const fmWidth = input.vara?.fmWidth;
+  if (fmWidth !== undefined && !isVaraFmWidth(fmWidth)) {
+    errors.push(`The VARA FM width must be Narrow or Wide.`);
+  }
+  if (input.txMode !== undefined && isRadioProfileMode(input.mode ?? "ardop")) {
+    const mode = input.mode ?? "ardop";
+    if (!txModesFor(mode).includes(input.txMode)) {
+      errors.push(
+        mode === "vara-fm"
+          ? "A VARA FM profile transmits in FM: choose Automatic, FM-DATA or FM as the transmit mode."
+          : "FM transmit modes are only for VARA FM profiles: choose a sideband as the transmit mode.",
+      );
+    }
   }
 
   const hostPort = input.ardop?.hostPort;
@@ -571,7 +639,9 @@ export function validateProfile(input: RadioProfileInput): string[] {
   }
 
   errors.push(...validateRigControl(input));
-  if (input.mode === "vara-hf") errors.push(...validateVaraPtt(input.ptt));
+  if (input.mode !== undefined && isRadioProfileMode(input.mode) && isVaraMode(input.mode)) {
+    errors.push(...validateVaraPtt(input.ptt));
+  }
 
   return errors;
 }
@@ -591,7 +661,7 @@ function validateVaraPtt(ptt: PttConfig | undefined): string[] {
   if (!key || !unkey) return []; // validatePtt already reports these
   if (icomCivAddressFromPtt(key, unkey) === null) {
     return [
-      "VARA HF can key by CAT command only with the Icom CI-V preset. " +
+      "VARA can key by CAT command only with the Icom CI-V preset. " +
         'Use an Icom preset, or key "Through rig control" or by serial RTS.',
     ];
   }
@@ -698,7 +768,7 @@ export function materialiseProfile(input: RadioProfileInput, id: string, platfor
     name: input.name.trim(),
     mode: isRadioProfileMode(input.mode) ? input.mode : "ardop",
     ardop: { hostPort: asPort(input.ardop?.hostPort, DEFAULT_ARDOP_HOST_PORT) },
-    vara: { bandwidth: parseVaraBandwidth(input.vara?.bandwidth) },
+    vara: parseVaraSettings(input.vara),
     hamlib: materialiseHamlib(input.hamlib, platform),
     txMode: parseTxMode(input.txMode),
     ptt: materialisePtt(input.ptt, platform),
@@ -820,6 +890,14 @@ function parseVaraBandwidth(raw: unknown): VaraHfBandwidth {
   return isVaraHfBandwidth(raw) ? raw : DEFAULT_VARA_HF_BANDWIDTH;
 }
 
+function parseVaraSettings(raw: unknown): RadioProfile["vara"] {
+  const r = isRecord(raw) ? raw : {};
+  return {
+    bandwidth: parseVaraBandwidth(r["bandwidth"]),
+    fmWidth: isVaraFmWidth(r["fmWidth"]) ? r["fmWidth"] : DEFAULT_VARA_FM_WIDTH,
+  };
+}
+
 function parseTxMode(raw: unknown): TxMode {
   return typeof raw === "string" && (TX_MODES as readonly string[]).includes(raw) ? (raw as TxMode) : "auto";
 }
@@ -856,7 +934,7 @@ function parseProfile(raw: unknown, index: number): RadioProfile | null {
     ardop: {
       hostPort: asPort(isRecord(raw["ardop"]) ? raw["ardop"]["hostPort"] : undefined, DEFAULT_ARDOP_HOST_PORT),
     },
-    vara: { bandwidth: parseVaraBandwidth(isRecord(raw["vara"]) ? raw["vara"]["bandwidth"] : undefined) },
+    vara: parseVaraSettings(raw["vara"]),
     hamlib: parseHamlib(raw["hamlib"]),
     txMode: parseTxMode(raw["txMode"]),
     ptt: parsePtt(raw["ptt"]),
@@ -1002,32 +1080,41 @@ export function migrate(raw: unknown, platform: string): unknown {
       const v4 = isRecord(v3) ? migrateV3ToV4(v3) : v3;
       const v5 = isRecord(v4) ? migrateV4ToV5(v4) : v4;
       const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
-      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      const v7 = isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      return isRecord(v7) ? migrateV7ToV8(v7) : v7;
     }
     case 2: {
       const v3 = migrateV2ToV3(raw);
       const v4 = isRecord(v3) ? migrateV3ToV4(v3) : v3;
       const v5 = isRecord(v4) ? migrateV4ToV5(v4) : v4;
       const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
-      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      const v7 = isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      return isRecord(v7) ? migrateV7ToV8(v7) : v7;
     }
     case 3: {
       const v4 = migrateV3ToV4(raw);
       const v5 = isRecord(v4) ? migrateV4ToV5(v4) : v4;
       const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
-      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      const v7 = isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      return isRecord(v7) ? migrateV7ToV8(v7) : v7;
     }
     case 4: {
       const v5 = migrateV4ToV5(raw);
       const v6 = isRecord(v5) ? migrateV5ToV6(v5) : v5;
-      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      const v7 = isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      return isRecord(v7) ? migrateV7ToV8(v7) : v7;
     }
     case 5: {
       const v6 = migrateV5ToV6(raw);
-      return isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      const v7 = isRecord(v6) ? migrateV6ToV7(v6) : v6;
+      return isRecord(v7) ? migrateV7ToV8(v7) : v7;
     }
-    case 6:
-      return migrateV6ToV7(raw);
+    case 6: {
+      const v7 = migrateV6ToV7(raw);
+      return isRecord(v7) ? migrateV7ToV8(v7) : v7;
+    }
+    case 7:
+      return migrateV7ToV8(raw);
     case CONFIG_SCHEMA_VERSION:
       return raw;
     default:
@@ -1239,6 +1326,29 @@ function migrateV6ToV7(raw: Record<string, unknown>): unknown {
         mode: isRadioProfileMode(entry["mode"]) ? entry["mode"] : "ardop",
         vara: { bandwidth: parseVaraBandwidth(isRecord(entry["vara"]) ? entry["vara"]["bandwidth"] : undefined) },
       };
+    }),
+  };
+}
+
+/**
+ * Version 8 adds VARA FM: `mode` can be "vara-fm", `vara` gains `fmWidth`, and
+ * `txMode` can be "fm" or "fm-data".
+ *
+ * Existing profiles keep their modem and get Narrow, which changes nothing on
+ * the air for them. Bumped for the same reason as 7: a schema 7 build would
+ * read a VARA FM profile as ARDOP rather than refuse it.
+ */
+function migrateV7ToV8(raw: Record<string, unknown>): unknown {
+  const profiles = raw["profiles"];
+  if (!Array.isArray(profiles)) return { ...raw, schemaVersion: 8 };
+
+  return {
+    ...raw,
+    schemaVersion: 8,
+    profiles: profiles.map((entry) => {
+      if (!isRecord(entry)) return entry;
+      // A value already present -- from a newer build, or a hand-edit -- wins.
+      return { ...entry, vara: parseVaraSettings(entry["vara"]) };
     }),
   };
 }

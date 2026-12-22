@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { TuningOpenRequest, TuningState } from "../../shared/ipcContract.ts";
+import type { TuningOpenRequest, TuningState, TuningTransmitKind } from "../../shared/ipcContract.ts";
 
 /**
  * Drives the tuning modem, which lives entirely in main.
@@ -36,7 +36,7 @@ export function useTuning(request: TuningOpenRequest) {
     void window.wl2go.tuning.setDriveLevel({ level }).then(setState);
   }, []);
 
-  const transmit = useCallback((kind: "twoTone" | "id") => {
+  const transmit = useCallback((kind: TuningTransmitKind) => {
     void window.wl2go.tuning.transmit({ kind }).then(setState);
   }, []);
 

@@ -30,6 +30,7 @@ import {
   type TxMode,
   DEFAULT_RIGCTLD_PORT,
   DEFAULT_VARA_HF_BANDWIDTH,
+  DEFAULT_VARA_FM_WIDTH,
   type HamlibConfig,
   type RadioProfileMode,
 } from "./configSchema.ts";
@@ -44,10 +45,12 @@ import { DEFAULT_PRESET_ID, findPreset } from "./pttPresets.ts";
  */
 export interface WizardDraft {
   name: string;
-  /** Which modem the profile runs: ARDOP, or VARA HF through XARA. */
+  /** Which modem the profile runs: ARDOP, or VARA HF / VARA FM through XARA. */
   mode: RadioProfileMode;
   /** VARA HF's default bandwidth, as text like the other select-backed numerics. */
   varaBandwidth: string;
+  /** VARA FM's width: "narrow" or "wide". Kept as text; validateProfile checks it. */
+  varaFmWidth: string;
   kind: "usb" | "lan";
   /** Empty means "not selected", which is legal -- rig control is Module 10. */
   serialPort: string;
@@ -129,6 +132,7 @@ export function emptyDraft(): WizardDraft {
     name: "",
     mode: "ardop",
     varaBandwidth: String(DEFAULT_VARA_HF_BANDWIDTH),
+    varaFmWidth: DEFAULT_VARA_FM_WIDTH,
     kind: "usb",
     serialPort: "",
     audioInput: null,
@@ -169,6 +173,7 @@ export function draftFromProfile(profile: RadioProfile): WizardDraft {
     name: profile.name,
     mode: profile.mode,
     varaBandwidth: String(profile.vara.bandwidth),
+    varaFmWidth: profile.vara.fmWidth,
     kind: profile.interface.type,
     hostPort: String(profile.ardop.hostPort),
     serialPort: usb?.serialPort ?? "",
@@ -233,7 +238,7 @@ export function toProfileInput(draft: WizardDraft, id?: string): RadioProfileInp
     name: draft.name,
     mode: draft.mode,
     ardop: { hostPort: Number.parseInt(draft.hostPort, 10) },
-    vara: { bandwidth: Number.parseInt(draft.varaBandwidth, 10) },
+    vara: { bandwidth: Number.parseInt(draft.varaBandwidth, 10), fmWidth: draft.varaFmWidth },
     hamlib: hamlibFromDraft(draft),
     txMode: draft.txMode,
     ptt: pttFromDraft(draft),
@@ -385,7 +390,8 @@ function ownedByIdentity(issue: string): boolean {
     issue.includes("needs a name") ||
     issue.includes("Unsupported mode") ||
     issue.includes("Unsupported modem") ||
-    issue.includes("VARA HF bandwidth")
+    issue.includes("VARA HF bandwidth") ||
+    issue.includes("VARA FM width")
   );
 }
 
@@ -396,7 +402,14 @@ function ownedByLan(issue: string): boolean {
 }
 
 function ownedByPtt(issue: string): boolean {
-  return issue.startsWith("PTT ") || issue.startsWith("The PTT ") || issue.startsWith("VARA HF can key");
+  // The transmit-mode rule rides here too: the picker lives with rig control
+  // on the same step as the keying.
+  return (
+    issue.startsWith("PTT ") ||
+    issue.startsWith("The PTT ") ||
+    issue.startsWith("VARA can key") ||
+    issue.includes("as the transmit mode")
+  );
 }
 
 function ownedByDrive(issue: string): boolean {

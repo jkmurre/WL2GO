@@ -7,7 +7,9 @@ import type {
   HamlibConfig,
   PttConfig,
   RadioProfileInput,
+  RadioProfileMode,
   TxMode,
+  VaraFmWidth,
 } from "./configSchema.ts";
 import type { ComposeDraft } from "./composeModel.ts";
 import type { PatFrequency } from "./ardopUrl.ts";
@@ -396,7 +398,7 @@ export type SessionStage =
   | "failed";
 
 /** Which way a session went out. Decides which stages can be entered. */
-export type SessionTransport = "telnet" | "ardop" | "varahf";
+export type SessionTransport = "telnet" | "ardop" | "varahf" | "varafm";
 
 /** What the UI needs to show about the current or last session. */
 export interface ConnectionState {
@@ -844,6 +846,10 @@ export interface TuningState {
  * station-level and genuinely global.
  */
 export interface TuningOpenRequest {
+  /** Which modem to tune with: ardopcf's two-tone test, or XARA's tune tone. */
+  mode: RadioProfileMode;
+  /** VARA FM's width, for a "vara-fm" draft; ignored otherwise. */
+  fmWidth: VaraFmWidth;
   audioInput: AudioDeviceSelection | null;
   audioOutput: AudioDeviceSelection | null;
   ptt: PttConfig;
@@ -867,9 +873,15 @@ export interface SetDriveLevelRequest {
 }
 
 export interface TuningTransmitRequest {
-  /** Two tones for five seconds, or one short identifying frame. */
-  kind: "twoTone" | "id";
+  /**
+   * ARDOP: two tones for five seconds ("twoTone"), or one short identifying
+   * frame ("id"). VARA: XARA's tune tone for VARA_TUNE_SECONDS ("tune"), or
+   * "stop" to end it early.
+   */
+  kind: TuningTransmitKind;
 }
+
+export type TuningTransmitKind = "twoTone" | "id" | "tune" | "stop";
 
 /** Renderer -> main request/response channels. */
 export interface IpcApi {

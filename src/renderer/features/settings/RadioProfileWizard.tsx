@@ -28,7 +28,6 @@ import {
   ModemFields,
   PttFields,
   RigControlFields,
-  VaraDriveLevelField,
 } from "./ProfileFieldGroups.tsx";
 
 export interface RadioProfileWizardProps {
@@ -259,14 +258,8 @@ export function RadioProfileWizard({
               here, which is the only chance to put the drive level in front of
               someone before their first transmission -- migration leaves
               existing profiles at full scale and cannot ask. */}
-          {draft.mode === "vara-hf" ? (
-            <VaraDriveLevelField draft={draft} update={update} />
-          ) : (
-            <>
-              <DriveLevelField draft={draft} update={update} />
-              <BusyDetField draft={draft} update={update} />
-            </>
-          )}
+          <DriveLevelField draft={draft} update={update} />
+          {draft.mode === "ardop" ? <BusyDetField draft={draft} update={update} /> : null}
           <div className="settings__actions">
             <button
               type="button"

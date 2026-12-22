@@ -20,7 +20,12 @@
 // teardown below is unconditional and runs on every path.
 
 import type { Writable } from "node:stream";
-import type { AudioDevice, TuningOpenRequest, TuningState } from "../../shared/ipcContract.ts";
+import type {
+  AudioDevice,
+  TuningOpenRequest,
+  TuningState,
+  TuningTransmitKind,
+} from "../../shared/ipcContract.ts";
 import { RECEIVE_LEVEL_FULL_SCALE } from "../../shared/webguiProtocol.ts";
 import { resolveAudioDevice } from "../audio/deviceResolver.ts";
 import { findFreePortPair, isPortFree } from "../util/tcpProbe.ts";
@@ -28,7 +33,18 @@ import { ArdopProcessManager } from "./ardopProcessManager.ts";
 import { ArdopHostClient } from "./ardopHostClient.ts";
 import { ArdopWebguiClient, webguiVersionRefusal } from "./ardopWebgui.ts";
 import { releasePtt } from "../serial/pttTester.ts";
-import { defaultPtt, type HamlibConfig, type PttConfig, type TxMode } from "../../shared/configSchema.ts";
+import {
+  defaultPtt,
+  driveLevelToVaraDb,
+  isVaraMode,
+  VARA_TUNE_SECONDS,
+  type HamlibConfig,
+  type PttConfig,
+  type RadioProfileMode,
+  type TxMode,
+} from "../../shared/configSchema.ts";
+import { XaraProcessManager } from "../vara/xaraProcessManager.ts";
+import { mapToXaraDevice } from "../vara/xaraDevices.ts";
 import { RigctldProcessManager } from "../rigctl/rigctldProcessManager.ts";
 import { RigctlClient } from "../rigctl/rigctlClient.ts";
 import { hamlibMode } from "../../shared/rigModes.ts";
@@ -69,6 +85,12 @@ export interface TuningSessionOptions {
    * thrown away.
    */
   createLogStream?: () => Writable;
+  /** Where XARA's output goes when the draft is a VARA profile. */
+  createXaraLogStream?: () => Writable;
+  /** Test seam: the VARA tuning modem on its scratch ports. */
+  createXaraModem?: (ports: { commandPort: number; uiPort: number }) => XaraProcessManager;
+  /** Test seam: the command client for either modem. */
+  createHostClient?: (port: number) => ArdopHostClient;
 }
 
 export class TuningSession {
@@ -85,6 +107,13 @@ export class TuningSession {
   private rig: RigctlClient | null = null;
   /** True once the resident rig control has been stood down and owes a resume. */
   private rigSuspended = false;
+  /** The tuning rigctld's port, for XARA's `--ptt rigctld:` when the draft keys that way. */
+  private rigPort: number | null = null;
+  /** The VARA tuning modem, when the draft is a VARA profile. Null otherwise. */
+  private xara: XaraProcessManager | null = null;
+  private offXaraTelemetry: (() => void) | null = null;
+  /** Ends the VARA tune tone after VARA_TUNE_SECONDS. */
+  private tuneTimer: ReturnType<typeof setTimeout> | null = null;
 
   private state: TuningState = idleState();
 
@@ -102,7 +131,7 @@ export class TuningSession {
   }
 
   isRunning(): boolean {
-    return this.modem !== null;
+    return this.modem !== null || this.xara !== null;
   }
 
   /**
@@ -125,7 +154,7 @@ export class TuningSession {
       this.setState({ ...idleState(), error: busy });
       return this.state;
     }
-    if (this.modem || this.starting) return this.state;
+    if (this.modem || this.xara || this.starting) return this.state;
 
     const callsign = this.opts.getCallsign().trim().toUpperCase();
     if (!callsign) {
@@ -138,6 +167,8 @@ export class TuningSession {
 
     this.starting = true;
     this.setState({ ...idleState(), phase: "starting" });
+
+    if (isVaraMode(request.mode)) return this.openVara(request, callsign);
 
     try {
       const devices = await this.opts.listAudioDevices();
@@ -156,7 +187,7 @@ export class TuningSession {
       // plain USB an Icom transmits its microphone, so the test would produce
       // no ALC movement however the drive level was set, which is exactly the
       // "drive level does nothing" the operator sees.
-      await this.startRigControl(request.hamlib, request.txMode);
+      await this.startRigControl(request.hamlib, request.txMode, request.mode);
 
       const modem = new ArdopProcessManager({
         resourcesBinDir: this.opts.resourcesBinDir,
@@ -221,8 +252,14 @@ export class TuningSession {
 
     const host = this.host;
     if (!host) return this.state;
-    const result = await host.send(`DRIVELEVEL ${clamped}`);
-    if (!result.ok) this.setState({ error: result.reply });
+    // XARA takes dB, in the same mapping a session is started with, so the
+    // level tuned here is exactly the level the session transmits at. It
+    // retunes a running tone live (station/mod.rs set_drive).
+    const command = this.xara ? `DRIVELEVEL ${driveLevelToVaraDb(clamped)}` : `DRIVELEVEL ${clamped}`;
+    const result = await host.send(command);
+    if (!result.ok || (this.xara && result.reply !== "OK")) {
+      this.setState({ error: this.xara ? `The VARA modem refused "${command}" (${result.reply}).` : result.reply });
+    }
     return this.state;
   }
 
@@ -232,10 +269,15 @@ export class TuningSession {
    * The caller is responsible for having asked the operator first -- this is
    * the point at which the radio actually goes on the air.
    */
-  async transmit(kind: "twoTone" | "id"): Promise<TuningState> {
+  async transmit(kind: TuningTransmitKind): Promise<TuningState> {
     const host = this.host;
     if (!host) {
       this.setState({ error: "The tuning modem is not running." });
+      return this.state;
+    }
+    if (this.xara) return this.transmitVara(kind, host);
+    if (kind !== "twoTone" && kind !== "id") {
+      this.setState({ error: "That test signal is VARA's; this is an ARDOP profile." });
       return this.state;
     }
     if (this.state.transmitting) return this.state;
@@ -270,6 +312,15 @@ export class TuningSession {
   async close(): Promise<TuningState> {
     this.meter?.close();
     this.meter = null;
+    if (this.tuneTimer) clearTimeout(this.tuneTimer);
+    this.tuneTimer = null;
+
+    // A VARA tune tone is stopped by command FIRST, while the socket is open:
+    // the cleanest way off the air, before the harder stops below. Bounded by
+    // the client's reply timeout, and never allowed to skip them.
+    if (this.xara && this.host) await this.host.send("TUNE OFF").catch(() => undefined);
+    this.offXaraTelemetry?.();
+    this.offXaraTelemetry = null;
 
     // Unkey through rig control FIRST, while every socket is still open.
     //
@@ -290,6 +341,14 @@ export class TuningSession {
     if (modem) {
       await modem.stop().catch(() => {});
       this.opts.onLog?.("Tuning modem stopped and the sound card released");
+    }
+    const xara = this.xara;
+    this.xara = null;
+    if (xara) {
+      // Stopping XARA releases RTS and its CAT port with the process, and its
+      // signal handler waits for PTT to drop (tnc_main.rs wait_released).
+      await xara.stop().catch(() => {});
+      this.opts.onLog?.("VARA tuning modem stopped and the sound card released");
     }
 
     // Unconditional, and AFTER the modem has let go of the port.
@@ -327,7 +386,7 @@ export class TuningSession {
    * wrong is precisely the operator who needs the tuning window, and refusing to
    * open it would leave them with no way to test anything.
    */
-  private async startRigControl(hamlib: HamlibConfig | null, txMode: TxMode): Promise<void> {
+  private async startRigControl(hamlib: HamlibConfig | null, txMode: TxMode, mode: RadioProfileMode): Promise<void> {
     if (!hamlib?.device) return;
 
     // The resident rigctld holds this same serial port whenever a rig profile
@@ -354,8 +413,9 @@ export class TuningSession {
       const client = new RigctlClient({ port });
       await client.connect();
       this.rig = client;
+      this.rigPort = port;
 
-      const wanted = hamlibMode(txMode);
+      const wanted = hamlibMode(txMode, mode);
       const set = await client.send(`\\set_mode ${wanted} 0`);
       this.opts.onLog?.(
         set.ok
@@ -376,12 +436,147 @@ export class TuningSession {
 
     const manager = this.rigctld;
     this.rigctld = null;
+    this.rigPort = null;
     if (manager) await manager.stop().catch(() => {});
 
     if (this.rigSuspended) {
       this.rigSuspended = false;
       await this.opts.resumeRigControl?.().catch(() => {});
     }
+  }
+
+  /**
+   * open() for a VARA draft: XARA on scratch ports, tuned with VARA's own TUNE.
+   *
+   * XARA's tune tone is a steady carrier scaled to the PEAK of its data signal
+   * (xara-phy hf/tx.rs tune_symbol), so setting the ALC against it carries
+   * over to a session at the same drive -- which is what made it VARA's own
+   * tuning method. The meter is XARA's receive peak from its read-only
+   * telemetry, in the same units as ardopcf's.
+   *
+   * Keying needs no bridge: XARA keys itself, through the tuning session's own
+   * rigctld when the draft keys by rig control.
+   */
+  private async openVara(request: TuningOpenRequest, callsign: string): Promise<TuningState> {
+    try {
+      const devices = await this.opts.listAudioDevices();
+      if (request.audioOutput === null) {
+        // Same rule as a session (assessRadioReadiness): "system default"
+        // resolves to the computer's speakers, and XARA in radio mode refuses
+        // it -- say why here instead of as a modem that would not start.
+        throw new Error("Choose the radio's audio output by name: VARA will not transmit into the system default.");
+      }
+      const capture = resolveAudioDevice(request.audioInput, devices, "capture");
+      const playback = resolveAudioDevice(request.audioOutput, devices, "playback");
+      if (!capture.ok) throw new Error(capture.message);
+      if (!playback.ok) throw new Error(playback.message);
+
+      const commandPort = await findFreePortPair();
+      const uiPort = await freeWebguiPort(commandPort);
+
+      // Rig first, for the same two reasons as ARDOP: the data mode, and --
+      // when the draft keys through rig control -- the rigctld XARA keys by.
+      await this.startRigControl(request.hamlib, request.txMode, request.mode);
+
+      const xara =
+        this.opts.createXaraModem?.({ commandPort, uiPort }) ??
+        new XaraProcessManager({
+          resourcesBinDir: this.opts.resourcesBinDir,
+          commandPort,
+          uiPort,
+          ...(this.opts.createXaraLogStream ? { createLogStream: this.opts.createXaraLogStream } : {}),
+        });
+
+      const xaraDevices = await xara.listDevices();
+      const cap = mapToXaraDevice(request.audioInput ? capture.device : null, devices, xaraDevices, "capture");
+      const play = mapToXaraDevice(playback.device, devices, xaraDevices, "playback");
+      if (!cap.ok) throw new Error(cap.message);
+      if (!play.ok) throw new Error(play.message);
+
+      xara.configure({
+        callsign,
+        bandwidth: 2300,
+        fmWidth: request.mode === "vara-fm" ? request.fmWidth : null,
+        captureDevice: cap.uid,
+        playbackDevice: play.uid,
+        ptt: request.ptt,
+        rigctldAddr: this.rigPort === null ? null : `127.0.0.1:${this.rigPort}`,
+        driveLevel: request.driveLevel,
+      });
+
+      // Registered, and the keying recorded, BEFORE start: a modem that
+      // started and then failed is still holding a sound card, and close()
+      // must know what to unkey however far this got.
+      this.xara = xara;
+      this.ptt = request.ptt;
+      this.offXaraTelemetry = xara.subscribe({
+        onStatus: (status) => {
+          const patch: Partial<TuningState> = {
+            receiveLevel: Math.round(Math.pow(10, status.rx.peak / 20) * RECEIVE_LEVEL_FULL_SCALE),
+          };
+          if (status.ptt !== this.state.transmitting) patch.transmitting = status.ptt;
+          this.setState(patch);
+        },
+        onUnavailable: (reason) => this.setState({ meterUnavailable: reason }),
+      });
+      await xara.start();
+
+      const host = this.opts.createHostClient?.(commandPort) ?? new ArdopHostClient({ port: commandPort });
+      await host.connect();
+      this.host = host;
+
+      this.setState({
+        phase: "ready",
+        driveLevel: request.driveLevel,
+        receiveLevel: 0,
+        transmitting: false,
+        error: null,
+        meterUnavailable: null,
+      });
+      this.opts.onLog?.(
+        `VARA tuning modem started on port ${commandPort} at ${driveLevelToVaraDb(request.driveLevel)} dB`,
+      );
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      await this.close();
+      this.setState({ ...idleState(), error: `The tuning modem could not start: ${message}` });
+    } finally {
+      this.starting = false;
+    }
+    return this.state;
+  }
+
+  /**
+   * VARA's test signal: TUNE at the current drive, stopped by WL2GO after
+   * VARA_TUNE_SECONDS, by "stop", or by close(). `transmitting` then follows
+   * XARA's own PTT report rather than a guess at the duration.
+   */
+  private async transmitVara(kind: TuningTransmitKind, host: ArdopHostClient): Promise<TuningState> {
+    if (kind === "stop") {
+      if (this.tuneTimer) clearTimeout(this.tuneTimer);
+      this.tuneTimer = null;
+      const off = await host.send("TUNE OFF");
+      if (!off.ok) this.setState({ error: off.reply });
+      return this.state;
+    }
+    if (kind !== "tune") {
+      this.setState({ error: "VARA has no two-tone test or ID frame; use the tune tone." });
+      return this.state;
+    }
+    if (this.state.transmitting || this.tuneTimer) return this.state;
+
+    const command = `TUNE ${driveLevelToVaraDb(this.state.driveLevel)}`;
+    this.setState({ transmitting: true, error: null });
+    const result = await host.send(command);
+    if (!result.ok || result.reply !== "OK") {
+      this.setState({ transmitting: false, error: `The VARA modem refused "${command}" (${result.reply}).` });
+      return this.state;
+    }
+    this.tuneTimer = setTimeout(() => {
+      this.tuneTimer = null;
+      if (this.host === host) void host.send("TUNE OFF");
+    }, VARA_TUNE_SECONDS * 1000);
+    return this.state;
   }
 
   /**

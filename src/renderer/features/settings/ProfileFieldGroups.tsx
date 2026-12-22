@@ -1,11 +1,16 @@
 import { useState } from "react";
 import type { SerialPortInfo } from "../../../shared/ipcContract.ts";
 import {
-  TX_MODES,
+  MODE_LABELS,
+  RADIO_PROFILE_MODES,
   VARA_HF_BANDWIDTHS,
   driveLevelToVaraDb,
   icomPttCommands,
+  isVaraFmWidth,
+  isVaraMode,
+  txModesFor,
   type PttMethod,
+  type RadioProfileMode,
   type TxMode,
 } from "../../../shared/configSchema.ts";
 import { txModeLabel, txModeNote } from "../../../shared/rigModes.ts";
@@ -147,14 +152,20 @@ export function LanFields({
  * Shown as a plain number here rather than a live slider: changing it means
  * nothing until it is applied to a running modem, and a slider that appears to
  * do something while nothing is transmitting would be a control with no effect.
- * The tuning window is where it can actually be heard.
+ * The tuning window is where it can actually be heard -- for every modem: ARDOP
+ * tunes with ardopcf's two-tone test, VARA with XARA's own tune tone, which is
+ * scaled to the peak of its data signal so the ALC reading carries over.
  */
 export function DriveLevelField({ draft, update }: DraftFieldsProps) {
   const [tuning, setTuning] = useState(false);
+  const vara = isVaraMode(draft.mode);
 
   return (
     <div className="field">
-      <span className="field__label">Transmit drive — {draft.driveLevel}</span>
+      <span className="field__label">
+        Transmit drive — {draft.driveLevel}
+        {vara ? ` (${driveLevelToVaraDb(draft.driveLevel)} dB)` : ""}
+      </span>
       <div className="settings__actions">
         <button type="button" className="btn btn--small" onClick={() => setTuning(true)}>
           Set the drive level…
@@ -163,6 +174,7 @@ export function DriveLevelField({ draft, update }: DraftFieldsProps) {
       <div className="field__help">
         Scales the audio the modem transmits. Lower it until the radio&rsquo;s ALC meter is barely
         moving — ALC acting on a digital signal is what distorts it.
+        {vara ? ` 100 is the VARA modem's own default of ${driveLevelToVaraDb(100)} dB.` : ""}
         {draft.driveLevel === 100
           ? " This is still at full scale, which is the modem's default rather than a level anyone chose."
           : ""}
@@ -172,13 +184,15 @@ export function DriveLevelField({ draft, update }: DraftFieldsProps) {
           // Straight from the draft, so the window tunes the radio being edited
           // rather than whichever profile happens to be active.
           target={{
+            mode: draft.mode,
+            fmWidth: isVaraFmWidth(draft.varaFmWidth) ? draft.varaFmWidth : "narrow",
             audioInput: draft.audioInput,
             audioOutput: draft.audioOutput,
             ptt: pttFromDraft(draft),
             driveLevel: draft.driveLevel,
             // The rig goes too. It is what keys the radio when this profile
             // keys through rig control, AND what puts the radio into a data
-            // mode -- without which the two-tone test modulates nothing and
+            // mode -- without which the test signal modulates nothing and
             // every drive level looks identical on the ALC meter.
             hamlib: hamlibFromDraft(draft),
             txMode: draft.txMode,
@@ -195,32 +209,37 @@ export function DriveLevelField({ draft, update }: DraftFieldsProps) {
 }
 
 /**
- * Which modem the profile runs, and VARA HF's bandwidth when that is the one.
+ * Which modem the profile runs, and VARA's bandwidth or width when it is one.
  *
  * Everything else in the profile -- devices, rig control, keying -- is shared,
  * so switching modem keeps it all. Only the fields that mean nothing to the
- * chosen modem are hidden elsewhere in the form.
+ * chosen modem are hidden elsewhere in the form. The transmit mode is the one
+ * exception: an HF sideband means nothing on FM and the reverse, so a choice
+ * the new modem cannot use goes back to Automatic.
  */
 export function ModemFields({ draft, update }: DraftFieldsProps) {
+  const choose = (mode: RadioProfileMode) =>
+    update({ mode, ...(txModesFor(mode).includes(draft.txMode) ? {} : { txMode: "auto" as TxMode }) });
   return (
     <>
       <fieldset className="field">
         <legend className="field__label">Modem</legend>
         <div className="field__radios">
-          <label className="radio">
-            <input type="radio" checked={draft.mode === "ardop"} onChange={() => update({ mode: "ardop" })} />
-            <span>ARDOP</span>
-          </label>
-          <label className="radio">
-            <input type="radio" checked={draft.mode === "vara-hf"} onChange={() => update({ mode: "vara-hf" })} />
-            <span>VARA HF</span>
-          </label>
+          {RADIO_PROFILE_MODES.map((mode) => (
+            <label className="radio" key={mode}>
+              <input type="radio" checked={draft.mode === mode} onChange={() => choose(mode)} />
+              <span>{MODE_LABELS[mode]}</span>
+            </label>
+          ))}
         </div>
         <div className="field__help">
           {draft.mode === "vara-hf"
             ? "Calls VARA HF gateways with XARA, an open-source modem that works with VARA HF 4.9. " +
               "The station list shows VARA HF gateways only."
-            : "Calls ARDOP gateways with ardopcf. The station list shows ARDOP gateways only."}
+            : draft.mode === "vara-fm"
+              ? "Calls VARA FM gateways on VHF/UHF with XARA, an open-source modem that works with VARA FM 4.4. " +
+                "The station list shows VARA FM gateways only."
+              : "Calls ARDOP gateways with ardopcf. The station list shows ARDOP gateways only."}
         </div>
       </fieldset>
       {draft.mode === "vara-hf" ? (
@@ -246,38 +265,34 @@ export function ModemFields({ draft, update }: DraftFieldsProps) {
           </div>
         </div>
       ) : null}
+      {draft.mode === "vara-fm" ? (
+        <fieldset className="field">
+          <legend className="field__label">VARA FM width</legend>
+          <div className="field__radios">
+            <label className="radio">
+              <input
+                type="radio"
+                checked={draft.varaFmWidth === "narrow"}
+                onChange={() => update({ varaFmWidth: "narrow" })}
+              />
+              <span>Narrow</span>
+            </label>
+            <label className="radio">
+              <input
+                type="radio"
+                checked={draft.varaFmWidth === "wide"}
+                onChange={() => update({ varaFmWidth: "wide" })}
+              />
+              <span>Wide</span>
+            </label>
+          </div>
+          <div className="field__help">
+            Narrow works through any FM radio&rsquo;s ordinary audio. Wide is faster but needs a radio
+            with a flat 9600-baud data port, and reaches only gateways that also run Wide.
+          </div>
+        </fieldset>
+      ) : null}
     </>
-  );
-}
-
-/**
- * Transmit drive for a VARA HF profile: a slider with the dB value XARA gets.
- *
- * Not the tuning window: that measures ardopcf's two-tone test, which says
- * nothing reliable about XARA's OFDM signal at the same setting. Set it the
- * ordinary way, by watching the ALC on the first transmissions.
- */
-export function VaraDriveLevelField({ draft, update }: DraftFieldsProps) {
-  return (
-    <div className="field">
-      <label className="field__label" htmlFor="vara-drive">
-        Transmit drive — {draft.driveLevel} ({driveLevelToVaraDb(draft.driveLevel)} dB)
-      </label>
-      <input
-        id="vara-drive"
-        type="range"
-        min={0}
-        max={100}
-        step={1}
-        value={draft.driveLevel}
-        onChange={(e) => update({ driveLevel: Number(e.target.value) })}
-      />
-      <div className="field__help">
-        Scales the audio the VARA modem transmits; 100 is the modem&rsquo;s own default of{" "}
-        {driveLevelToVaraDb(100)} dB. Lower it until the radio&rsquo;s ALC meter barely moves on the
-        first transmissions.
-      </div>
-    </div>
   );
 }
 
@@ -434,13 +449,13 @@ export function RigControlFields({ draft, update, ports }: RigControlFieldsProps
               value={draft.txMode}
               onChange={(e) => update({ txMode: e.target.value as TxMode })}
             >
-              {TX_MODES.map((mode) => (
+              {txModesFor(draft.mode).map((mode) => (
                 <option key={mode} value={mode}>
-                  {txModeLabel(mode)}
+                  {txModeLabel(mode, draft.mode)}
                 </option>
               ))}
             </select>
-            <div className="field__help">{txModeNote(draft.txMode)}</div>
+            <div className="field__help">{txModeNote(draft.txMode, draft.mode)}</div>
           </div>
         </>
       ) : null}

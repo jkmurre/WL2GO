@@ -10,7 +10,7 @@ import type { CheckStatus, ConnectionState, SessionStage, SessionTransport } fro
 
 /** Whether a session went out over the radio (through a modem) rather than the internet. */
 export function isRadioTransport(transport: SessionTransport | undefined): boolean {
-  return transport === "ardop" || transport === "varahf";
+  return transport === "ardop" || transport === "varahf" || transport === "varafm";
 }
 
 /** A steady dot, as opposed to CheckStatus's four; matches the renderer's DotStatus. */

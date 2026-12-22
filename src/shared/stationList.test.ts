@@ -40,6 +40,7 @@ function row(over: Partial<StationRow> = {}): StationRow {
     linkQuality: 50,
     dialUrl: "ardop:///K0RMS",
     bandwidth: null,
+    fmWide: null,
     ...over,
   };
 }
@@ -121,7 +122,7 @@ describe("toStationRow", () => {
   it("keeps a station whose URL cannot be dialled, but marks it so", () => {
     // Worth showing: the operator may still want to see that the station is
     // there and on what frequency. It just cannot be clicked.
-    const parsed = toStationRow(patRecord({ url: "varafm:///K0RMS" }));
+    const parsed = toStationRow(patRecord({ url: "packet:///K0RMS" }));
     assert.equal(parsed?.callsign, "K0RMS");
     assert.equal(parsed?.dialUrl, null);
   });

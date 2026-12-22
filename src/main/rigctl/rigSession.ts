@@ -136,7 +136,7 @@ export class RigSession {
       };
     }
 
-    const wanted = hamlibMode(profile.txMode);
+    const wanted = hamlibMode(profile.txMode, profile.mode);
 
     // Read BEFORE writing, so there is something to put back even if the write
     // half fails. A snapshot taken afterwards would record our own change.

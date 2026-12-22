@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useTuning } from "../../hooks/useTuning.ts";
 import type { TuningOpenRequest } from "../../../shared/ipcContract.ts";
+import { driveLevelToVaraDb, isVaraMode, MODE_LABELS, VARA_TUNE_SECONDS } from "../../../shared/configSchema.ts";
 
 export interface TuningModalProps {
   /**
@@ -31,7 +32,10 @@ export interface TuningModalProps {
  */
 export function TuningModal({ target, onDone, onCancel }: TuningModalProps) {
   const { state, setDriveLevel, transmit } = useTuning(target);
-  const [armed, setArmed] = useState<"twoTone" | "id" | null>(null);
+  const [armed, setArmed] = useState<"twoTone" | "id" | "tune" | null>(null);
+  // VARA tunes with XARA's own tune tone: a steady carrier at the peak level
+  // of its data signal, so the ALC reading carries over to a session.
+  const vara = isVaraMode(target.mode);
 
   const ready = state?.phase === "ready";
   const level = state?.driveLevel ?? target.driveLevel;
@@ -55,6 +59,7 @@ export function TuningModal({ target, onDone, onCancel }: TuningModalProps) {
         <div className="field">
           <label className="field__label" htmlFor="drive-level">
             Drive level — {level}
+            {vara ? ` (${driveLevelToVaraDb(level)} dB)` : ""}
           </label>
           <input
             id="drive-level"
@@ -67,8 +72,9 @@ export function TuningModal({ target, onDone, onCancel }: TuningModalProps) {
             onChange={(e) => setDriveLevel(Number(e.target.value))}
           />
           <div className="field__help">
-            0 is silence, 100 is full scale. The modem confirms each change, so this shows what it is
-            actually set to rather than what was asked for.
+            {vara
+              ? `100 is the ${MODE_LABELS[target.mode]} modem's own default. Moving this while the tune tone is on changes it live.`
+              : "0 is silence, 100 is full scale. The modem confirms each change, so this shows what it is actually set to rather than what was asked for."}
           </div>
         </div>
 
@@ -99,9 +105,11 @@ export function TuningModal({ target, onDone, onCancel }: TuningModalProps) {
           {armed ? (
             <>
               <div className="settings__notice">
-                {armed === "twoTone"
-                  ? `This transmits for ${5} seconds at the drive level above. Use a dummy load or a clear frequency.`
-                  : "This transmits one short frame carrying your callsign. Use a dummy load or a clear frequency."}
+                {armed === "tune"
+                  ? `This transmits a steady tone for up to ${VARA_TUNE_SECONDS} seconds at the drive level above. Use a dummy load or a clear frequency.`
+                  : armed === "twoTone"
+                    ? `This transmits for ${5} seconds at the drive level above. Use a dummy load or a clear frequency.`
+                    : "This transmits one short frame carrying your callsign. Use a dummy load or a clear frequency."}
               </div>
               <div className="settings__actions">
                 <button
@@ -119,6 +127,23 @@ export function TuningModal({ target, onDone, onCancel }: TuningModalProps) {
                 </button>
               </div>
             </>
+          ) : vara ? (
+            <div className="settings__actions">
+              <button
+                type="button"
+                className="btn btn--small"
+                disabled={!ready || state?.transmitting}
+                onClick={() => setArmed("tune")}
+              >
+                {state?.transmitting ? "Transmitting…" : `Send tune tone (${VARA_TUNE_SECONDS} s)`}
+              </button>
+              {/* Always reachable while keyed: the one control that ends it early. */}
+              {state?.transmitting ? (
+                <button type="button" className="btn btn--small btn--danger" onClick={() => transmit("stop")}>
+                  Stop
+                </button>
+              ) : null}
+            </div>
           ) : (
             <div className="settings__actions">
               <button

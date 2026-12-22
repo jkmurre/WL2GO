@@ -43,7 +43,7 @@ function usbProfile(over: Partial<RadioProfile> = {}): RadioProfile {
     name: over.name ?? "IC-7300",
     mode: "ardop",
     ardop: { hostPort: 8515 },
-    vara: { bandwidth: 2300 },
+    vara: { bandwidth: 2300, fmWidth: "narrow" },
     hamlib: over.hamlib ?? null,
     txMode: over.txMode ?? "auto",
     ptt: over.ptt ?? { method: "cat", port: "/dev/cu.x", baud: 19200, keyHex: "AA", unkeyHex: "BB" },

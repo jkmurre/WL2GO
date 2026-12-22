@@ -180,7 +180,7 @@ export class ArdopHostClient {
 /**
  * Lines ardopcf sends on its own, which are never the answer to a command.
  *
- * Kept to the ones actually documented as unsolicited. Anything not on this
+ * Kept to the ones actually documented as unsolicited, by ardopcf or XARA. Anything not on this
  * list is treated as a reply, which is the safe direction: a misrouted reply
  * shows the operator an odd string, while a misrouted notification would make
  * every command time out.
@@ -191,6 +191,13 @@ function isAsyncNotification(line: string): boolean {
     line.startsWith("PTT ") ||
     line.startsWith("BUSY ") ||
     line.startsWith("NEWSTATE") ||
-    line.startsWith("STATUS")
+    line.startsWith("STATUS") ||
+    // XARA's own unprompted lines (xara-host response.rs), for the VARA
+    // tuning window, which drives XARA's command port with this same client.
+    // None of them can be an ardopcf reply.
+    line.startsWith("SN ") ||
+    line.startsWith("BITRATE") ||
+    line.startsWith("BUFFER") ||
+    line === "IAMALIVE"
   );
 }

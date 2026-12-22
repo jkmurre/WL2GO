@@ -25,14 +25,18 @@ The first public test build of WL2GO, an all-in-one Winlink email client for ama
 
    Each new test build asks again, because its signature changes.
 
-## New in v2612-1: VARA HF
+## New in v2612-1: VARA HF and VARA FM
 
-- **VARA HF connections.** Set a Radio Profile's **Modem** to **VARA HF** (in Settings, or on the first step of the setup wizard) to call VARA HF gateways. WL2GO runs [XARA](https://github.com/Tom-Neverwinter/xara-streisand), a bundled open-source modem that works with VARA HF 4.9. You don't need to install VARA or anything else.
-- With VARA HF the station browser lists only VARA HF gateways, and each one is called at the bandwidth it advertises (500, 2300 or 2750 Hz). Direct calls use the profile's bandwidth.
+- **VARA HF and VARA FM connections.** Set a Radio Profile's **Modem** to **VARA HF** or **VARA FM** (in Settings, or on the first step of the setup wizard). WL2GO runs [XARA](https://github.com/Tom-Neverwinter/xara-streisand), a bundled open-source modem that works with VARA HF 4.9 and VARA FM 4.4. You don't need to install VARA or anything else.
+- The station browser lists only gateways for the profile's modem. VARA HF gateways are called at the bandwidth they advertise (500, 2300 or 2750 Hz); direct calls use the profile's bandwidth.
+- **VARA FM** profiles choose **Narrow** or **Wide**. Narrow works through any FM radio's ordinary audio; Wide needs a radio with a 9600-baud data port. The station browser warns if a gateway runs the other width. With rig control, the radio is put into FM-DATA (or FM) instead of a sideband.
+- Everything ARDOP has now works with VARA too:
+  - **Drive tuning window:** VARA sends XARA's tune tone, a steady carrier at the peak level of its data signal, for up to 10 seconds. Move the drive slider while it's on until the ALC barely moves. The level you set is the level the session uses.
+  - **Clear-channel check:** WL2GO listens for 10 clear seconds before every VARA call, and asks before calling into a busy channel.
+  - **TX/RX lights** and the session's sign-off and station-ID stages in the status bar.
 - Keying works as it does for ARDOP: VOX, serial RTS, through rig control, or a CAT command with the **Icom CI-V preset**. Custom CAT hex strings are ARDOP-only.
-- Set the transmit drive with the slider in the profile, and check the ALC on the first few transmissions. The drive-level tuning window and the pre-call clear-channel check are ARDOP-only for now. With VARA HF, Pat checks for a busy channel before it dials.
-- A VARA HF profile needs the radio's audio output chosen by name. It won't transmit into the Mac's default output.
-- Existing profiles stay on ARDOP. The config file moves to schema 7, so an older WL2GO build backs it up instead of misreading it.
+- A VARA profile needs the radio's audio output chosen by name. It won't transmit into the Mac's default output.
+- Existing profiles stay on ARDOP. The config file moves to schema 8, so an older WL2GO build backs it up instead of misreading it.
 
 ## What's in this build
 
@@ -54,7 +58,7 @@ The first public test build of WL2GO, an all-in-one Winlink email client for ama
 
 - Only macOS on Apple Silicon so far. Windows and Linux builds aren't packaged yet.
 - No auto-update. Download each new build by hand.
-- VARA and packet aren't supported. VARA is closed source and can't be bundled.
+- Packet isn't supported. VARA itself is closed source and can't be bundled; WL2GO uses XARA, an independent open-source modem that works with it, so compatibility depends on XARA.
 
 ## Bundled components
 

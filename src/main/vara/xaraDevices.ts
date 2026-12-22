@@ -86,7 +86,7 @@ export function mapToXaraDevice(
     return {
       ok: false,
       message:
-        "VARA HF needs the radio's audio output chosen by name, not the system default, " +
+        "VARA needs the radio's audio output chosen by name, not the system default, " +
         "so it can never transmit into the computer's speakers. Pick the output device in the profile.",
     };
   }

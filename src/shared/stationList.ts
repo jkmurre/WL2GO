@@ -46,6 +46,12 @@ export interface StationRow {
    * out of the string is how it gets dropped.
    */
   bandwidth: StationBandwidth | null;
+  /**
+   * VARA FM rows only: whether the gateway runs Wide, from its mode string
+   * ("VARA FM WIDE"). Null for every other modem. A narrow radio cannot link
+   * with a wide gateway, so the browser warns rather than hides it.
+   */
+  fmWide: boolean | null;
 }
 
 export type StationSort = "quality" | "distance" | "callsign" | "frequency";
@@ -76,13 +82,15 @@ export function toStationRow(raw: unknown): StationRow | null {
   const prediction = raw["prediction"];
   const linkQuality = isRecord(prediction) ? asFiniteNumber(prediction["link_quality"]) : null;
 
-  // ARDOP or VARA HF, whichever the row is: the listing is fetched for the
-  // active profile's modem, so a row only ever needs the one that matches.
+  // ARDOP, VARA HF or VARA FM, whichever the row is: the listing is fetched
+  // for the active profile's modem, so a row only ever needs the one that
+  // matches.
   const url = typeof raw["url"] === "string" ? raw["url"] : "";
   const ardop = url ? parseRmsUrl(url) : null;
   const vara = url && !ardop ? parseVaraRmsUrl(url) : null;
   const parsed = ardop ?? vara;
-  const scheme = ardop ? "ardop" : "varahf";
+  const scheme = ardop ? "ardop" : (vara?.transport ?? "varahf");
+  const modes = typeof raw["modes"] === "string" ? raw["modes"] : "";
   const tuningKhz = tuningFrequencyKhz(raw as Partial<RmsStation>);
   const bandwidth = parsed?.bandwidth ?? null;
 
@@ -95,12 +103,13 @@ export function toStationRow(raw: unknown): StationRow | null {
     gridsquare: typeof raw["gridsquare"] === "string" ? raw["gridsquare"] : "",
     distanceKm: asFiniteNumber(raw["distance"]),
     bearingDeg: asFiniteNumber(raw["azimuth"]),
-    modes: typeof raw["modes"] === "string" ? raw["modes"] : "",
+    modes,
     tuningKhz,
     linkQuality,
     // Stripped of freq here, once, so no caller can dial an unsanitised URL.
     dialUrl: parsed ? `${scheme}:///${parsed.target}${parsed.bandwidth ? `?bw=${parsed.bandwidth}` : ""}` : null,
     bandwidth,
+    fmWide: vara?.transport === "varafm" ? /\bWIDE\b/i.test(modes) : null,
   };
 }
 

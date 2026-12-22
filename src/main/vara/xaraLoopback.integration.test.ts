@@ -27,6 +27,10 @@ import { AirLink } from "../audio/airLink.ts";
 import { PatApiClient } from "../pat/patApiClient.ts";
 import { PatProcessManager } from "../pat/patProcessManager.ts";
 import { findFreeLoopbackPort, waitForTcpPort } from "../util/tcpProbe.ts";
+import { buildVaraUrl } from "../../shared/varaUrl.ts";
+import type { ModemActivity } from "../../shared/ipcContract.ts";
+import { XaraActivityTracker } from "./xaraActivity.ts";
+import { XaraTelemetryClient, type XaraStatus } from "./xaraTelemetry.ts";
 
 const ENABLED = process.env["WL2GO_LOOPBACK"] === "1";
 const KEEP = process.env["WL2GO_LOOPBACK_KEEP"] === "1";
@@ -44,9 +48,20 @@ interface Mode {
   url: string;
 }
 
+// Dialled with WL2GO's own URL builder, as a session would.
 const MODES: Mode[] = [
-  { name: "VARA HF 2300", xara: ["--hf", "2300"], transport: "varahf", url: `varahf:///${CALL_B}?bw=2300` },
-  { name: "VARA FM narrow", xara: ["--fm", "narrow"], transport: "varafm", url: `varafm:///${CALL_B}` },
+  {
+    name: "VARA HF 2300",
+    xara: ["--hf", "2300"],
+    transport: "varahf",
+    url: buildVaraUrl({ transport: "varahf", target: CALL_B, bandwidth: "2300" }),
+  },
+  {
+    name: "VARA FM narrow",
+    xara: ["--fm", "narrow"],
+    transport: "varafm",
+    url: buildVaraUrl({ transport: "varafm", target: CALL_B, bandwidth: "2300" }),
+  },
 ];
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -61,20 +76,21 @@ afterEach(async () => {
 });
 
 /**
- * A base port whose successor is free too: XARA takes base (command) and
- * base+1 (data). `avoid` lists bases already handed out: a port the OS just
+ * A base port whose next two are free too: XARA takes base (command),
+ * base+1 (data) and, here, base+2 (telemetry). `avoid` lists bases already handed out: a port the OS just
  * reported free is not reserved, so it can come back again.
  */
 async function freePortPair(avoid: readonly number[] = []): Promise<number> {
   for (let i = 0; i < 20; i++) {
     const p = await findFreeLoopbackPort();
-    if (avoid.some((q) => Math.abs(q - p) <= 1)) continue;
-    const ok = await new Promise<boolean>((resolve) => {
-      const s = net.createServer();
-      s.once("error", () => resolve(false));
-      s.listen(p + 1, "127.0.0.1", () => s.close(() => resolve(true)));
-    });
-    if (ok) return p;
+    if (avoid.some((q) => Math.abs(q - p) <= 2)) continue;
+    const free = (port: number) =>
+      new Promise<boolean>((resolve) => {
+        const s = net.createServer();
+        s.once("error", () => resolve(false));
+        s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+      });
+    if ((await free(p + 1)) && (await free(p + 2))) return p;
   }
   throw new Error("no free port pair");
 }
@@ -90,6 +106,34 @@ interface Xara {
   proc: ChildProcess;
   log: () => string;
   port: number;
+  /** The read-only telemetry port, as WL2GO opens it in a session. */
+  uiPort: number;
+}
+
+/**
+ * WL2GO's own telemetry client and activity tracker on a XARA, exactly as
+ * index.ts wires them for a session: what the status bar would have shown.
+ */
+function watch(x: Xara) {
+  const changes: ModemActivity[] = [];
+  const statuses: XaraStatus[] = [];
+  const stages: string[] = [];
+  const tracker = new XaraActivityTracker({
+    onChange: (a) => changes.push(a),
+    onSignOff: () => stages.push("sign-off"),
+    onIdStart: () => stages.push("id"),
+  });
+  const client = new XaraTelemetryClient({
+    port: x.uiPort,
+    onStatus: (st) => {
+      statuses.push(st);
+      tracker.onStatus(st);
+    },
+    onTrace: (t) => tracker.onTrace(t),
+  });
+  client.connect();
+  cleanups.push(() => client.close());
+  return { changes, statuses, stages };
 }
 
 async function startXara(call: string, mode: Mode, socketPath: string, logFile: string, port: number): Promise<Xara> {
@@ -97,6 +141,7 @@ async function startXara(call: string, mode: Mode, socketPath: string, logFile: 
     "--call", call, ...mode.xara,
     "--audio", "sock", "--capture", socketPath, "--playback", socketPath,
     "--port", String(port), "--kiss-port", "off",
+    "--ui-port", String(port + 2), "--ui-addr", "127.0.0.1",
   ];
   const out = fs.createWriteStream(logFile);
   let text = "";
@@ -119,7 +164,7 @@ async function startXara(call: string, mode: Mode, socketPath: string, logFile: 
     label: `xara ${call}`,
     shouldAbort: () => (proc.exitCode !== null ? `xara ${call} exited: ${text.trim()}` : null),
   });
-  return { proc, log: () => text, port };
+  return { proc, log: () => text, port, uiPort: port + 2 };
 }
 
 /**
@@ -237,6 +282,8 @@ describe("XARA loopback over WL2GO's AirLink", { skip: !ENABLED && "set WL2GO_LO
       const { dir, air, xa, xb } = await startPair(mode);
       const patA = await startPat(path.join(dir, "pat-a"), CALL_A, mode, xa.port, false);
       const patB = await startPat(path.join(dir, "pat-b"), CALL_B, mode, xb.port, true);
+      const lightsA = watch(xa);
+      await until("A's status stream", 10_000, async () => lightsA.statuses.length > 0);
 
       const subject = `loopback ${mode.name} ${randomBytes(4).toString("hex")}`;
       const body = `Sent over WL2GO's AirLink.\n${randomBytes(600).toString("base64")}\n`;
@@ -264,13 +311,23 @@ describe("XARA loopback over WL2GO's AirLink", { skip: !ENABLED && "set WL2GO_LO
         assert.ok(on > 0, `${who} never keyed`);
         assert.equal(count(x.log(), "PTT OFF"), on, `${who} PTT ON/OFF unbalanced`);
       }
+      // The status bar, as WL2GO would have driven it from A's telemetry: TX
+      // lit and put out again, frames decoded, and nothing left lit after.
+      await until("A's lights to settle", 5000, async () => lightsA.changes.at(-1)?.transmitting === false);
+      assert.ok(lightsA.changes.some((c) => c.transmitting), "TX light never lit");
+      assert.ok(lightsA.changes.some((c) => c.rx === "good"), "RX light never showed a good decode");
+      assert.ok(lightsA.statuses.some((st) => st.state !== "Listen"), "telemetry never left Listen");
+      console.log(`${mode.name}: ${lightsA.changes.length} light changes, stages ${JSON.stringify(lightsA.stages)}`);
       const s = air.stats;
       console.log(`${mode.name}: ${s.ticks} blocks clocked, late ${JSON.stringify(s.late)}, resyncs ${s.resyncs}`);
     });
   }
 
-  it("reports a busy channel on the command port, then clear", { timeout: 60_000 }, async () => {
+  it("reports a busy channel on the command port and the telemetry stream, then clear", { timeout: 60_000 }, async () => {
     const { air, xa } = await startPair(MODES[0]!);
+    // The channel check's source: telemetry, with the command port also open,
+    // as it would be once Pat attaches.
+    const lights = watch(xa);
     const cmd = net.connect(xa.port, "127.0.0.1");
     cleanups.push(() => void cmd.destroy());
     let heard = "";
@@ -282,5 +339,8 @@ describe("XARA loopback over WL2GO's AirLink", { skip: !ENABLED && "set WL2GO_LO
     air.inject("a", toneBurst(1500, 3000, -12));
     await until("BUSY ON while the tone plays", 10_000, async () => heard.includes("BUSY ON"));
     await until("BUSY OFF after it stops", 20_000, async () => heard.lastIndexOf("BUSY OFF") > heard.lastIndexOf("BUSY ON"));
+    assert.ok(lights.statuses.some((st) => st.busy), "telemetry never reported busy");
+    assert.equal(lights.statuses.at(-1)?.busy, false, "telemetry still busy after the tone");
+    assert.ok(lights.changes.some((c) => c.rx === "receiving"), "RX light never showed the signal");
   });
 });

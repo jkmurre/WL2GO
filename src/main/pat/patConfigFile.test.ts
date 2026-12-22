@@ -190,6 +190,7 @@ describe("mergePatConfig", () => {
       // out of date and SHOULD be rewritten.
       ardop: { addr: "127.0.0.1:8515", rig: "", ptt_ctrl: false },
       varahf: { addr: "127.0.0.1:8300", bandwidth: 2300, rig: "", ptt_ctrl: false },
+      varafm: { addr: "127.0.0.1:8300", rig: "", ptt_ctrl: false },
       prediction: { engine: "voacap-api" },
     });
     const { changed } = mergePatConfig(current, identity({ mycall: "W1AW", locator: "FN31pr", versionReportingDisabled: false }));
@@ -213,6 +214,7 @@ describe("mergePatConfig", () => {
     const current = patDefaults({
       ardop: { addr: "127.0.0.1:8515", rig: "", ptt_ctrl: false },
       varahf: { addr: "127.0.0.1:8300", bandwidth: 2300, rig: "", ptt_ctrl: false },
+      varafm: { addr: "127.0.0.1:8300", rig: "", ptt_ctrl: false },
       prediction: { engine: "voacap-api" },
     });
     const { config, changed } = mergePatConfig(current, identity({ mycall: "", locator: "", versionReportingDisabled: false }));
@@ -241,6 +243,12 @@ describe("mergePatConfig / VARA HF", () => {
     assert.equal(varahf["ptt_ctrl"], false);
   });
 
+  it("points Pat's varafm transport at the same XARA, with no bandwidth of its own", () => {
+    const current = patDefaults({ varafm: { addr: "localhost:8300", custom: "keep" } });
+    const { config } = mergePatConfig(current, identity({ rigAddr: "127.0.0.1:4532" }));
+    assert.deepEqual(config["varafm"], { addr: "127.0.0.1:8300", custom: "keep", rig: "wl2go", ptt_ctrl: false });
+  });
+
   it("reports a change when the varahf section is out of date", () => {
     const current = patDefaults({
       mycall: "W1AW",
@@ -248,6 +256,7 @@ describe("mergePatConfig / VARA HF", () => {
       versionReportingDisabled: false,
       ardop: { addr: "127.0.0.1:8515", rig: "", ptt_ctrl: false },
       varahf: { addr: "127.0.0.1:8300", bandwidth: 2300, rig: "", ptt_ctrl: true },
+      varafm: { addr: "127.0.0.1:8300", rig: "", ptt_ctrl: false },
       prediction: { engine: "voacap-api" },
     });
     const { changed } = mergePatConfig(current, identity({ mycall: "W1AW", locator: "FN31pr", versionReportingDisabled: false }));
@@ -281,6 +290,7 @@ describe("mergePatConfig / rig control", () => {
       hamlib_rigs: { wl2go: { network: "tcp", address: RIG_ADDR } },
       ardop: { addr: "127.0.0.1:8515", rig: "wl2go", ptt_ctrl: true },
       varahf: { addr: "127.0.0.1:8300", bandwidth: 2300, rig: "wl2go", ptt_ctrl: false },
+      varafm: { addr: "127.0.0.1:8300", rig: "wl2go", ptt_ctrl: false },
     });
     const { config } = mergePatConfig(current, identity({ rigAddr: null }));
     assert.deepEqual(config["hamlib_rigs"], {});
@@ -306,6 +316,7 @@ describe("mergePatConfig / rig control", () => {
       hamlib_rigs: { wl2go: { network: "tcp", address: RIG_ADDR } },
       ardop: { addr: "127.0.0.1:8515", rig: "wl2go", ptt_ctrl: true },
       varahf: { addr: "127.0.0.1:8300", bandwidth: 2300, rig: "wl2go", ptt_ctrl: false },
+      varafm: { addr: "127.0.0.1:8300", rig: "wl2go", ptt_ctrl: false },
       prediction: { engine: "voacap-api" },
       mycall: "W1AW",
       locator: "FN31pr",
@@ -376,6 +387,7 @@ describe("applyPatIdentity", () => {
         versionReportingDisabled: false,
         ardop: { addr: "127.0.0.1:8515", rig: "", ptt_ctrl: false },
         varahf: { addr: "127.0.0.1:8300", bandwidth: 2300, rig: "", ptt_ctrl: false },
+        varafm: { addr: "127.0.0.1:8300", rig: "", ptt_ctrl: false },
         prediction: { engine: "voacap-api" },
       }),
     );

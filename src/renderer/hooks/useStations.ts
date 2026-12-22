@@ -16,7 +16,7 @@ export interface UseStationsResult {
 /**
  * The RMS gateway list.
  *
- * Fetched for the active profile's modem only (mode=ardop or mode=varahf),
+ * Fetched for the active profile's modem only (mode=ardop, varahf or varafm),
  * because this list exists to answer "who can I call over the air with this
  * radio", and a gateway on the other modem is not an answer to that.
  *
@@ -40,7 +40,7 @@ export function useStations(open: boolean, mode: RadioProfileMode = "ardop"): Us
     setError(null);
 
     window.wl2go.pat
-      .rmsList({ mode: mode === "vara-hf" ? "varahf" : "ardop", ...(force ? { forceDownload: true } : {}) })
+      .rmsList({ mode: mode === "vara-hf" ? "varahf" : mode === "vara-fm" ? "varafm" : "ardop", ...(force ? { forceDownload: true } : {}) })
       .then((list) => {
         if (!live) return;
         setRows(toStationRows(list));

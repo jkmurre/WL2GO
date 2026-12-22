@@ -16,8 +16,9 @@ import { ComposeWindows, type ComposeWindowHandle } from "./drafts/composeWindow
 import { loopbackAddr } from "./util/loopback.ts";
 import { ArdopProcessManager } from "./ardop/ardopProcessManager.ts";
 import { XaraProcessManager } from "./vara/xaraProcessManager.ts";
-import { VARA_COMMAND_PORT } from "../shared/configSchema.ts";
+import { VARA_COMMAND_PORT, VARA_UI_PORT } from "../shared/configSchema.ts";
 import { ModemActivityTracker } from "./ardop/modemActivity.ts";
+import { XaraActivityTracker } from "./vara/xaraActivity.ts";
 import { FinalIdWatcher } from "./ardop/finalIdWatcher.ts";
 import { ArdopConnectionManager } from "./ardop/ardopConnectionManager.ts";
 import { TuningSession } from "./ardop/tuningSession.ts";
@@ -179,6 +180,22 @@ const modemActivity = new ModemActivityTracker({
   onPtt: (on) => finalIdWatcher.noteTransmit(on),
 });
 
+/**
+ * The same lights for a VARA session, fed from XARA's telemetry stream. Same
+ * IPC channel and the same session-stage hooks, so the status bar behaves the
+ * same whichever modem is running. No onPtt: the final-ID watcher is an ARDOP
+ * fix, and XARA does not report DISCONNECTED until its CW ID is done.
+ */
+const varaActivity = new XaraActivityTracker({
+  onChange: (activity) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("ardop:activity", activity);
+    }
+  },
+  onSignOff: () => connectionManager?.beginSignOff(),
+  onIdStart: () => connectionManager?.beginSendingId(),
+});
+
 function broadcastArdopState(state: ArdopProcessState): void {
   // A modem that is not running is neither keyed nor decoding, whatever its
   // log said last. Without this the lights freeze on their final session state.
@@ -216,6 +233,7 @@ function createTuningSession(resourcesBinDir: string): TuningSession {
     // an operator starts when the radio is misbehaving, so its output is the
     // output most worth keeping.
     createLogStream: () => subprocessLogStream("ardopcf"),
+    createXaraLogStream: () => subprocessLogStream("xara"),
     getModemVersion: async () => {
       try {
         return (await readFile(path.join(appPaths().resourcesBin, "ARDOPCF_VERSION"), "utf8")).trim();
@@ -469,15 +487,25 @@ function createArdopManager(resourcesBinDir: string): ArdopProcessManager {
 }
 
 /**
- * The VARA HF modem. Like ardopcf it is built here and started only for a
- * session, for the same reasons. Its console is logged but not fed to the
- * TX/RX activity lights, which parse ardopcf's own log lines.
+ * The VARA HF / VARA FM modem. Like ardopcf it is built here and started only
+ * for a session, for the same reasons. The TX/RX lights follow its read-only
+ * telemetry stream rather than its console.
  */
 function createXaraManager(resourcesBinDir: string): XaraProcessManager {
   const manager = new XaraProcessManager({
     resourcesBinDir,
     commandPort: VARA_COMMAND_PORT,
+    uiPort: VARA_UI_PORT,
     createLogStream: () => subprocessLogStream("xara"),
+    // A modem that is not running is neither keyed nor decoding.
+    onStateChange: (state) => {
+      if (state.state !== "running") varaActivity.reset();
+    },
+  });
+  manager.subscribe({
+    onStatus: (status) => varaActivity.onStatus(status),
+    onTrace: (text) => varaActivity.onTrace(text),
+    onUnavailable: () => varaActivity.reset(),
   });
   subprocesses.push(manager);
   return manager;

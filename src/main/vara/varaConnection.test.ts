@@ -1,8 +1,9 @@
 /**
- * A VARA HF session through ArdopConnectionManager, with every subprocess
- * faked: the ARDOP modem must never be touched, the clear-channel check (an
- * ardopcf host-socket feature) must not run, XARA must get the mapped device
- * UIDs and the profile's keying, and Pat must dial a varahf:// URL.
+ * VARA HF and VARA FM sessions through ArdopConnectionManager, with every
+ * subprocess faked: the ARDOP modem must never be touched, the clear-channel
+ * check must listen on XARA's telemetry (never ardopcf's host socket), XARA
+ * must get the mapped device UIDs and the profile's keying, and Pat must dial
+ * a varahf:// or varafm:// URL.
  */
 
 import assert from "node:assert/strict";
@@ -10,7 +11,9 @@ import { describe, it } from "node:test";
 import { ArdopConnectionManager, assessRadioReadiness } from "../ardop/ardopConnectionManager.ts";
 import type { ArdopProcessManager } from "../ardop/ardopProcessManager.ts";
 import type { PatConnectionManager } from "../pat/patConnectionManager.ts";
-import type { XaraProcessManager, XaraRuntimeConfig } from "./xaraProcessManager.ts";
+import type { XaraProcessManager, XaraRuntimeConfig, XaraTelemetryListener } from "./xaraProcessManager.ts";
+import type { XaraStatus } from "./xaraTelemetry.ts";
+import type { ChannelCheckEvent } from "../../shared/ipcContract.ts";
 import type { FinalIdWatcher } from "../ardop/finalIdWatcher.ts";
 import { defaultPtt, type RadioProfile } from "../../shared/configSchema.ts";
 import type { AudioDevice, ConnectionState } from "../../shared/ipcContract.ts";
@@ -39,7 +42,7 @@ function varaProfile(over: Partial<RadioProfile> = {}): RadioProfile {
     name: "IC-7300 VARA",
     mode: "vara-hf",
     ardop: { hostPort: 8515 },
-    vara: { bandwidth: 2300 },
+    vara: { bandwidth: 2300, fmWidth: "narrow" },
     hamlib: null,
     txMode: "auto",
     ptt: defaultPtt(),
@@ -57,9 +60,39 @@ function varaProfile(over: Partial<RadioProfile> = {}): RadioProfile {
   };
 }
 
-function harness(profile: RadioProfile) {
+function status(busy: boolean): XaraStatus {
+  const silent = { rms: -120, peak: -120, clip: 0 };
+  return { rx: silent, tx: silent, ptt: false, busy, tuning: false, drive: -5, state: "Listen", sn: null };
+}
+
+interface HarnessOptions {
+  /**
+   * Busy levels XARA reports, one per status tick from start (5 ms apart); the
+   * last repeats. Default: always clear. Empty: XARA never reports at all.
+   */
+  busy?: boolean[];
+  /** Why telemetry is off for this run, as XaraProcessManager reports it. */
+  telemetryUnavailable?: string | null;
+  /** XARA dies this many ms after start. */
+  diesAfterMs?: number;
+  /** Answers the hold dialog, as the operator would. */
+  onHold?: (manager: ArdopConnectionManager) => void;
+}
+
+function harness(profile: RadioProfile, opts: HarnessOptions = {}) {
   const calls: string[] = [];
+  const checks: ChannelCheckEvent[] = [];
   let configured: XaraRuntimeConfig | null = null;
+  const listeners = new Set<XaraTelemetryListener>();
+  let latest: XaraStatus | null = null;
+  let running = false;
+  let ticker: ReturnType<typeof setInterval> | null = null;
+  const script = opts.busy ?? [false];
+
+  const stopTicking = () => {
+    if (ticker) clearInterval(ticker);
+    ticker = null;
+  };
 
   // Only isRunning may be asked (Stop checks every modem); anything else is a bug.
   const ardop = new Proxy(
@@ -85,11 +118,34 @@ function harness(profile: RadioProfile) {
     },
     start: async () => {
       calls.push("xara-start");
+      running = true;
+      if (script.length === 0) return;
+      let tick = 0;
+      ticker = setInterval(() => {
+        const busy = script[Math.min(tick++, script.length - 1)]!;
+        latest = status(busy);
+        for (const l of listeners) l.onStatus?.(latest);
+      }, 5);
+      if (opts.diesAfterMs !== undefined) {
+        setTimeout(() => {
+          running = false;
+          stopTicking();
+        }, opts.diesAfterMs);
+      }
     },
     stop: async () => {
       calls.push("xara-stop");
+      running = false;
+      latest = null;
+      stopTicking();
     },
-    isRunning: () => false,
+    isRunning: () => running,
+    subscribe(listener: XaraTelemetryListener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    latestStatus: () => latest,
+    telemetryUnavailable: () => opts.telemetryUnavailable ?? null,
     resetModem: async () => {
       calls.push("xara-reset");
       return { ok: true, message: "" };
@@ -134,9 +190,15 @@ function harness(profile: RadioProfile) {
     createHostClient: () => {
       throw new Error("the ARDOP clear-channel check ran during a VARA session");
     },
+    channelClearWindowMs: 40,
+    varaTelemetryWaitMs: 100,
+    onChannelCheck: (event) => {
+      checks.push(event);
+      if (event.promptOperator) opts.onHold?.(manager);
+    },
   });
 
-  return { manager, calls, configured: () => configured };
+  return { manager, calls, checks, configured: () => configured };
 }
 
 describe("a VARA HF session", () => {
@@ -166,7 +228,7 @@ describe("a VARA HF session", () => {
   });
 
   it("ignores an ARDOP-style bandwidth and uses the profile's", async () => {
-    const { manager, calls } = harness(varaProfile({ vara: { bandwidth: 2750 } }));
+    const { manager, calls } = harness(varaProfile({ vara: { bandwidth: 2750, fmWidth: "narrow" } }));
     await manager.connect({ target: "K0RMS", bandwidth: "2000MAX" });
     assert.ok(calls.includes("dial:varahf:varahf:///K0RMS?bw=2750"));
   });
@@ -179,11 +241,76 @@ describe("a VARA HF session", () => {
     assert.equal(configured()?.ptt.method, "rigctld");
   });
 
+  it("waits out a channel that is busy from the start, then dials once it clears", async () => {
+    const { manager, calls, checks } = harness(varaProfile(), { busy: [true, true, true, true, false] });
+    await manager.connect({ target: "K0RMS" });
+    const prompts = checks.filter((c) => c.promptOperator);
+    assert.equal(prompts.length, 1, "the hold dialog is asked for once");
+    assert.ok(checks.some((c) => c.phase === "monitoring"), "a fresh window ran after the hold");
+    assert.equal(checks.at(-1)?.phase, "done");
+    assert.ok(calls.includes("dial:varahf:varahf:///K0RMS?bw=2300"));
+  });
+
+  it("does not dial when the operator abandons a held call", async () => {
+    const { manager, calls } = harness(varaProfile(), {
+      busy: [true],
+      onHold: (m) => m.channelDecision("abort"),
+    });
+    await manager.connect({ target: "K0RMS" });
+    assert.equal(calls.some((c) => c.startsWith("dial:")), false);
+    assert.ok(calls.some((c) => c.startsWith("fail:") && /clear channel/.test(c)));
+    assert.ok(calls.includes("xara-stop"));
+  });
+
+  it("calls anyway when XARA's status stream is unavailable", async () => {
+    const { manager, calls } = harness(varaProfile(), { telemetryUnavailable: "protocol 2" });
+    await manager.connect({ target: "K0RMS" });
+    assert.ok(calls.includes("dial:varahf:varahf:///K0RMS?bw=2300"));
+  });
+
+  it("calls anyway when XARA never reports at all", async () => {
+    const { manager, calls } = harness(varaProfile(), { busy: [] });
+    await manager.connect({ target: "K0RMS" });
+    assert.ok(calls.includes("dial:varahf:varahf:///K0RMS?bw=2300"));
+  });
+
+  it("abandons the call when XARA dies during the check", async () => {
+    const { manager, calls } = harness(varaProfile(), { busy: [true], diesAfterMs: 20 });
+    await manager.connect({ target: "K0RMS" });
+    assert.equal(calls.some((c) => c.startsWith("dial:")), false);
+  });
+
   it("resets XARA, not ardopcf, on Stop", async () => {
     const { manager, calls } = harness(varaProfile());
     const result = await manager.abort();
     assert.equal(result.ok, true);
     assert.ok(calls.includes("xara-reset"));
+  });
+});
+
+describe("a VARA FM session", () => {
+  const fmProfile = (width: "narrow" | "wide" = "narrow") =>
+    varaProfile({ name: "FT-991 VARA FM", mode: "vara-fm", vara: { bandwidth: 2300, fmWidth: width } });
+
+  it("starts XARA in FM at the profile's width and dials varafm with no bandwidth", async () => {
+    const { manager, calls, configured } = harness(fmProfile("wide"));
+    await manager.connect({ target: "W1FM-10", bandwidth: "2300" });
+    assert.ok(calls.includes("begin-modem-start:varafm"));
+    assert.ok(calls.includes("dial:varafm:varafm:///W1FM-10"));
+    assert.equal(configured()?.fmWidth, "wide");
+  });
+
+  it("runs the clear-channel check like VARA HF", async () => {
+    const { manager, checks } = harness(fmProfile());
+    await manager.connect({ target: "W1FM-10" });
+    assert.ok(checks.some((c) => c.phase === "monitoring"));
+  });
+
+  it("refuses a system-default output too", () => {
+    const profile = fmProfile();
+    if (profile.interface.type !== "usb") throw new Error("fixture");
+    profile.interface.usb.audioOutput = null;
+    assert.equal(assessRadioReadiness(profile, PRESENT).ok, false);
   });
 });
 

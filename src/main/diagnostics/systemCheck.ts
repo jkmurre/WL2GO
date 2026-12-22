@@ -316,7 +316,7 @@ export async function runSystemCheck(input: SystemCheckInput): Promise<Diagnosti
     const xara = input.xaraState.binary;
     checks.push({
       id: "xara-binary",
-      label: "VARA HF modem (XARA) vendored",
+      label: "VARA modem (XARA) vendored",
       status: !xara?.exists ? "fail" : xara.matchesHost ? "pass" : "fail",
       detail: !xara?.exists
         ? "Not found"

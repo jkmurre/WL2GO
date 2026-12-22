@@ -152,6 +152,14 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
     rig: identity.rigAddr ? WL2GO_RIG_NAME : "",
     ptt_ctrl: false,
   };
+  // VARA FM: the same XARA on the same port (only one modem ever runs), the
+  // same single-keyer rule. No bandwidth: narrow or wide is XARA's --fm.
+  const varafm = {
+    ...asRecord(current["varafm"]),
+    addr: identity.varaAddr,
+    rig: identity.rigAddr ? WL2GO_RIG_NAME : "",
+    ptt_ctrl: false,
+  };
   const prediction = { ...asRecord(current["prediction"]), engine: identity.predictionEngine };
 
   const merged: PatConfig = {
@@ -162,6 +170,7 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
     hamlib_rigs: rigs,
     ardop,
     varahf,
+    varafm,
     prediction,
   };
 
@@ -174,6 +183,7 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
   const currentArdop = asRecord(current["ardop"]);
   const currentRig = asRecord(asRecord(current["hamlib_rigs"])[WL2GO_RIG_NAME]);
   const currentVara = asRecord(current["varahf"]);
+  const currentVaraFm = asRecord(current["varafm"]);
 
   const changed =
     current["mycall"] !== identity.mycall ||
@@ -186,6 +196,9 @@ export function mergePatConfig(current: PatConfig, identity: PatIdentity): Merge
     currentVara["bandwidth"] !== varahf.bandwidth ||
     currentVara["rig"] !== varahf.rig ||
     currentVara["ptt_ctrl"] !== varahf.ptt_ctrl ||
+    currentVaraFm["addr"] !== varafm.addr ||
+    currentVaraFm["rig"] !== varafm.rig ||
+    currentVaraFm["ptt_ctrl"] !== varafm.ptt_ctrl ||
     (currentRig["address"] ?? null) !== identity.rigAddr ||
     asRecord(current["prediction"])["engine"] !== identity.predictionEngine ||
     current[PASSWORD_FIELD] !== "";

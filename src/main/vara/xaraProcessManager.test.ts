@@ -41,8 +41,23 @@ describe("XaraProcessManager.buildArgs", () => {
     assert.equal(flag(list, "--port"), "8300");
     assert.equal(flag(list, "--kiss-port"), "off");
     assert.ok(list.includes("--radio"));
-    assert.equal(list.includes("--ui-port"), false, "no web UI: it can key the radio");
+  });
+
+  it("opens the telemetry port read-only, on loopback, and never with controls", () => {
+    const list = args();
+    assert.equal(flag(list, "--ui-port"), "8302");
+    assert.equal(flag(list, "--ui-addr"), "127.0.0.1");
+    // --ui-control is what would let a token holder key the radio.
     assert.equal(list.includes("--ui-control"), false);
+    assert.equal(list.includes("--ui-token"), false);
+    assert.equal(list.includes("--state-dir"), false);
+  });
+
+  it("runs VARA FM at the profile's width instead of an HF bandwidth", () => {
+    const list = args({ fmWidth: "wide" });
+    assert.equal(flag(list, "--fm"), "wide");
+    assert.equal(list.includes("--hf"), false);
+    assert.equal(flag(args({ fmWidth: null }), "--hf"), "2300");
   });
 
   it("passes the callsign, bandwidth and the mapped device UIDs", () => {
@@ -57,7 +72,7 @@ describe("XaraProcessManager.buildArgs", () => {
   it("maps full drive to XARA's own default and scales down in amplitude", () => {
     assert.equal(flag(args({ driveLevel: 100 }), "--drive-db"), "-5");
     assert.equal(flag(args({ driveLevel: 50 }), "--drive-db"), "-11");
-    assert.equal(flag(args({ driveLevel: 0 }), "--drive-db"), "-60");
+    assert.equal(flag(args({ driveLevel: 0 }), "--drive-db"), "-30");
   });
 
   it("records only when asked, into the directory given", () => {

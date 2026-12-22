@@ -367,6 +367,7 @@ export function App() {
           {stationsOpen ? (
             <StationBrowser
               mode={activeProfile?.mode ?? "ardop"}
+              fmWidth={activeProfile?.vara.fmWidth ?? "narrow"}
               warnings={radio.readiness?.warnings ?? []}
               tunesRadio={activeProfile?.hamlib != null}
               radioOnly={radioOnly}

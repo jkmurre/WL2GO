@@ -18,6 +18,7 @@ import {
   isValidCallsign,
   isValidGridSquare,
   materialiseProfile,
+  txModesFor,
   migrate,
   newProfileId,
   normaliseCallsign,
@@ -647,7 +648,7 @@ describe("migrate to schema 5", () => {
   });
 
   it("replaces an unrecognised transmit mode with auto", () => {
-    const migrated = migrate(v4({ profiles: [{ ...v4().profiles[0], txMode: "fm" }] }), "darwin");
+    const migrated = migrate(v4({ profiles: [{ ...v4().profiles[0], txMode: "am" }] }), "darwin");
     assert.equal(profilesOf(migrated)[0]["txMode"], "auto");
   });
 
@@ -982,9 +983,9 @@ describe("VARA HF profiles (schema 7)", () => {
       { schemaVersion: 6, profiles: [{ name: "Old", mode: "ardop", ardop: { hostPort: 8515 } }] },
       "darwin",
     ) as { schemaVersion: number; profiles: Record<string, unknown>[] };
-    assert.equal(migrated.schemaVersion, 7);
+    assert.equal(migrated.schemaVersion, CONFIG_SCHEMA_VERSION);
     assert.equal(migrated.profiles[0]?.["mode"], "ardop");
-    assert.deepEqual(migrated.profiles[0]?.["vara"], { bandwidth: 2300 });
+    assert.deepEqual(migrated.profiles[0]?.["vara"], { bandwidth: 2300, fmWidth: "narrow" });
   });
 
   it("refuses a modem or bandwidth it does not know", () => {
@@ -1027,6 +1028,52 @@ describe("VARA HF profiles (schema 7)", () => {
     assert.equal(driveLevelToVaraDb(100), -5);
     assert.equal(driveLevelToVaraDb(50), -11);
     assert.equal(driveLevelToVaraDb(10), -25);
-    assert.equal(driveLevelToVaraDb(0), -60);
+    assert.equal(driveLevelToVaraDb(0), -30);
+    assert.equal(driveLevelToVaraDb(1), -30, "clamped at XARA's DRIVELEVEL floor");
+    assert.ok(Number.isInteger(driveLevelToVaraDb(37)), "whole dB, as XARA's host commands take it");
+  });
+});
+
+describe("VARA FM profiles (schema 8)", () => {
+  const fm = (over: Partial<RadioProfileInput> = {}): RadioProfileInput => ({
+    ...USB_PROFILE,
+    mode: "vara-fm",
+    vara: { fmWidth: "wide" },
+    ...over,
+  });
+
+  it("migrates schema 7 to 8, giving every profile Narrow and keeping its modem", () => {
+    const migrated = migrate(
+      { schemaVersion: 7, profiles: [{ name: "HF", mode: "vara-hf", vara: { bandwidth: 500 } }] },
+      "darwin",
+    ) as { schemaVersion: number; profiles: Record<string, unknown>[] };
+    assert.equal(migrated.schemaVersion, 8);
+    assert.equal(migrated.profiles[0]?.["mode"], "vara-hf");
+    assert.deepEqual(migrated.profiles[0]?.["vara"], { bandwidth: 500, fmWidth: "narrow" });
+  });
+
+  it("keeps a VARA FM profile's mode and width through save and load", () => {
+    const profile = materialiseProfile(fm(), "id-1");
+    assert.equal(profile.mode, "vara-fm");
+    assert.equal(profile.vara.fmWidth, "wide");
+  });
+
+  it("refuses an unknown width, an HF sideband on FM, and FM on HF", () => {
+    assert.match(validateProfile(fm({ vara: { fmWidth: "medium" } })).join(" "), /VARA FM width/);
+    assert.match(validateProfile(fm({ txMode: "usb-data" })).join(" "), /VARA FM profile transmits in FM/);
+    assert.match(validateProfile({ ...USB_PROFILE, mode: "vara-hf", txMode: "fm" }).join(" "), /only for VARA FM/);
+    assert.deepEqual(validateProfile(fm({ txMode: "fm-data" })), []);
+    assert.deepEqual(validateProfile(fm({ txMode: "auto" })), []);
+  });
+
+  it("applies the VARA keying rule to FM as well", () => {
+    const ptt = { method: "cat" as const, port: "/dev/cu.x", baud: 9600, keyHex: "AA", unkeyHex: "BB" };
+    assert.match(validateProfile(fm({ ptt })).join(" "), /VARA can key by CAT command only/);
+  });
+
+  it("offers only the transmit modes that suit the modem", () => {
+    assert.deepEqual([...txModesFor("vara-fm")], ["auto", "fm-data", "fm"]);
+    assert.equal(txModesFor("ardop").includes("fm"), false);
+    assert.equal(txModesFor("vara-hf").includes("usb-data"), true);
   });
 });

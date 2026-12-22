@@ -15,7 +15,9 @@ export function describeProfile(profile: RadioProfile): string {
   // Named only for VARA: ARDOP was the only modem for long enough that an
   // unprefixed summary already means it, and every existing profile is one.
   const summary = describeConnection(profile);
-  return profile.mode === "vara-hf" ? `VARA HF ${profile.vara.bandwidth} Hz · ${summary}` : summary;
+  if (profile.mode === "vara-hf") return `VARA HF ${profile.vara.bandwidth} Hz · ${summary}`;
+  if (profile.mode === "vara-fm") return `VARA FM ${profile.vara.fmWidth === "wide" ? "Wide" : "Narrow"} · ${summary}`;
+  return summary;
 }
 
 function describeConnection(profile: RadioProfile): string {
@@ -49,7 +51,7 @@ function describeConnection(profile: RadioProfile): string {
  */
 export function describeRigControl(profile: RadioProfile): string {
   if (!profile.hamlib) return "no rig control — tune by hand";
-  return `rig control on ${profile.hamlib.device ?? "no CAT port"} · ${txModeLabel(profile.txMode)}`;
+  return `rig control on ${profile.hamlib.device ?? "no CAT port"} · ${txModeLabel(profile.txMode, profile.mode)}`;
 }
 
 /**

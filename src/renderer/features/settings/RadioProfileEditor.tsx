@@ -18,7 +18,6 @@ import {
   ModemFields,
   PttFields,
   RigControlFields,
-  VaraDriveLevelField,
 } from "./ProfileFieldGroups.tsx";
 import { TestVerdict } from "./RadioProfileWizard.tsx";
 
@@ -135,14 +134,8 @@ export function RadioProfileEditor({
           />
           <RigControlFields draft={draft} update={update} ports={devices.serial} />
           <PttFields draft={draft} update={update} ports={devices.serial} />
-          {draft.mode === "vara-hf" ? (
-            <VaraDriveLevelField draft={draft} update={update} />
-          ) : (
-            <>
-              <DriveLevelField draft={draft} update={update} />
-              <BusyDetField draft={draft} update={update} />
-            </>
-          )}
+          <DriveLevelField draft={draft} update={update} />
+          {draft.mode === "ardop" ? <BusyDetField draft={draft} update={update} /> : null}
           <AudioDevicePicker
             id="audio-input"
             label="Audio input (from radio)"

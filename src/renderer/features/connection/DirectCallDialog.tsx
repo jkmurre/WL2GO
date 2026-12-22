@@ -22,7 +22,7 @@ export interface DirectCallDialogProps {
   /** The remembered Radio-Only toggle, shared with the station browser. */
   radioOnly: boolean;
   onRadioOnlyChange: (value: boolean) => void;
-  /** The active profile's modem; decides which bandwidths are offered. */
+  /** The active profile's modem; decides which bandwidths are offered (none for VARA FM). */
   mode?: RadioProfileMode;
   /** VARA HF only: the profile's own bandwidth, the default choice. */
   defaultVaraBandwidth?: number;
@@ -162,6 +162,8 @@ export function DirectCallDialog({
           </div>
         </div>
 
+{/* VARA FM has no per-call bandwidth: narrow or wide is the profile's. */}
+        {mode === "vara-fm" ? null : (
         <div className="field">
           <label className="field__label" htmlFor="direct-call-bw">
             Bandwidth
@@ -181,6 +183,7 @@ export function DirectCallDialog({
             ))}
           </select>
         </div>
+        )}
 
         <fieldset className="field">
           <legend className="field__label">Winlink network</legend>

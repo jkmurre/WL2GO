@@ -26,7 +26,7 @@ import type {
   ChannelHoldDecision,
   ConnectionState,
 } from "../../shared/ipcContract.ts";
-import { lanReadinessIssues, type RadioProfile } from "../../shared/configSchema.ts";
+import { isVaraMode, lanReadinessIssues, type RadioProfile } from "../../shared/configSchema.ts";
 import { buildArdopUrl, isArdopBandwidth } from "../../shared/ardopUrl.ts";
 import { buildVaraUrl, isVaraBandwidthString } from "../../shared/varaUrl.ts";
 import type { XaraProcessManager } from "../vara/xaraProcessManager.ts";
@@ -66,7 +66,7 @@ export interface ArdopConnectionOptions {
   getProfile: () => RadioProfile | null;
   listAudioDevices: () => Promise<AudioDevice[]>;
   getModem: () => ArdopProcessManager | null;
-  /** The VARA HF modem. Absent (the default, and in older tests) means VARA profiles cannot connect. */
+  /** The VARA HF / VARA FM modem. Absent (the default, and in older tests) means VARA profiles cannot connect. */
   getVaraModem?: () => XaraProcessManager | null;
   /** WL2GO's rigctld as "host:port", for XARA keying through rig control. */
   getRigctldAddr?: () => string | null;
@@ -89,6 +89,11 @@ export interface ArdopConnectionOptions {
   createHostClient?: (port: number) => ChannelCheckClient;
   /** Test seam; defaults to the monitor's 10-second operating requirement. */
   channelClearWindowMs?: number;
+  /**
+   * Test seam; how long the VARA channel check waits for XARA's telemetry to
+   * say anything before giving up and calling anyway. Default 5 seconds.
+   */
+  varaTelemetryWaitMs?: number;
   /** Test seam; defaults to the 2-second settle after a pre-tune QSY. */
   qsySettleMs?: number;
   /** Whether Settings > Diagnostics has audio recording on. Default off. */
@@ -175,7 +180,7 @@ export function assessRadioReadiness(
   const playback = resolveAudioDevice(usb.audioOutput, devices, "playback");
   if (!playback.ok) return { ok: false, reason: playback.message, warnings: [] };
 
-  if (profile.mode === "vara-hf" && usb.audioOutput === null) {
+  if (isVaraMode(profile.mode) && usb.audioOutput === null) {
     // XARA will not transmit into "whatever macOS is routing sound to", and
     // it is right not to. Said here so the menu entry explains itself. The
     // SAVED selection is what is checked: a null one resolves to the actual
@@ -183,7 +188,7 @@ export function assessRadioReadiness(
     // resolved device would wave it through.
     return {
       ok: false,
-      reason: "VARA HF needs the radio's audio output chosen by name in the profile, not the system default.",
+      reason: "VARA needs the radio's audio output chosen by name in the profile, not the system default.",
       warnings: [],
     };
   }
@@ -304,11 +309,15 @@ export class ArdopConnectionManager {
       throw new Error(assessRadioReadiness(profile, []).reason ?? "This profile cannot be used on the air yet.");
     }
 
-    const vara = profile.mode === "vara-hf";
+    const vara = isVaraMode(profile.mode);
+    const fm = profile.mode === "vara-fm";
+    // Pat's transport for this profile: one name, used for the session stage
+    // and the dial URL alike, so the two cannot disagree.
+    const transport = fm ? "varafm" : vara ? "varahf" : "ardop";
     const ardopModem = vara ? null : this.opts.getModem();
     const varaModem = vara ? (this.opts.getVaraModem?.() ?? null) : null;
     const modem: SessionModem | null = vara ? varaModem : ardopModem;
-    if (!modem) throw new Error(vara ? "The VARA HF modem is not available." : "The modem is not available.");
+    if (!modem) throw new Error(vara ? "The VARA modem is not available." : "The modem is not available.");
 
     const devices = await this.opts.listAudioDevices();
     const captureResolved = resolveAudioDevice(profile.interface.usb.audioInput, devices, "capture");
@@ -348,7 +357,7 @@ export class ArdopConnectionManager {
     this.running = true;
     // Set before anything slow happens: starting the modem is the first thing
     // an operator watches, and on a busy machine it is not instant.
-    session.beginModemStart(vara ? "varahf" : "ardop");
+    session.beginModemStart(transport);
     this.sessionUsesSignOff = !vara;
 
     // A blank sign-off slate for this session: the watcher's PTT history and
@@ -387,12 +396,15 @@ export class ArdopConnectionManager {
     try {
       if (varaModem) {
         this.opts.onLog?.(
-          `Starting the VARA HF modem for "${profile.name}" at ${profile.vara.bandwidth} Hz ` +
+          (fm
+            ? `Starting the VARA FM modem for "${profile.name}" (${profile.vara.fmWidth}) `
+            : `Starting the VARA HF modem for "${profile.name}" at ${profile.vara.bandwidth} Hz `) +
             `(capture ${varaCapture}, playback ${varaPlayback})`,
         );
         varaModem.configure({
           callsign: (this.opts.getCallsign?.() ?? "").trim().toUpperCase(),
           bandwidth: profile.vara.bandwidth,
+          fmWidth: fm ? profile.vara.fmWidth : null,
           captureDevice: varaCapture,
           playbackDevice: varaPlayback,
           ptt: profile.ptt,
@@ -498,11 +510,15 @@ export class ArdopConnectionManager {
 
       // Listen before transmitting. Ten consecutive clear seconds are required
       // before the dial; a busy channel holds the call and asks the operator.
-      // ARDOP only: the check attaches to ardopcf's host socket, which Pat
-      // has not opened yet. Pat's varahf transport keeps VARA's single command
-      // connection itself and refuses to dial into a busy channel.
+      // ARDOP listens on ardopcf's host socket, which Pat has not opened yet.
+      // VARA listens on XARA's read-only telemetry, because XARA's command
+      // port takes one client and that client is about to be Pat.
       session.beginChannelCheck();
-      const verdict = ardopModem ? await this.runChannelCheck(ardopModem) : "clear";
+      const verdict = ardopModem
+        ? await this.runChannelCheck(ardopModem)
+        : varaModem
+          ? await this.runVaraChannelCheck(varaModem)
+          : "clear";
       if (verdict === "abort") {
         session.failSession("The call was cancelled while waiting for a clear channel.");
         this.opts.onLog?.(`The call to ${request.target} was cancelled during the channel check`);
@@ -514,9 +530,11 @@ export class ArdopConnectionManager {
 
       const url = vara
         ? buildVaraUrl({
+            transport: fm ? "varafm" : "varahf",
             target: request.target,
             // Always explicit: a row's advertised bandwidth, else the profile's.
             // Pat's own varahf.bandwidth is a fixed default (patConfigFile.ts).
+            // VARA FM carries none; buildVaraUrl drops it.
             bandwidth:
               request.bandwidth && isVaraBandwidthString(request.bandwidth)
                 ? request.bandwidth
@@ -541,7 +559,7 @@ export class ArdopConnectionManager {
       // beforeFinish: the session is not "finished" until the final station
       // ID is off the air -- Pat reports the mail exchange over up to three
       // seconds BEFORE ardopcf's deferred IDFrame + CW ID even starts.
-      return await session.connect(vara ? "varahf" : "ardop", url, {
+      return await session.connect(transport, url, {
         modemStarted: true,
         beforeFinish: () => this.awaitSignOff(),
       });
@@ -659,6 +677,97 @@ export class ArdopConnectionManager {
   }
 
   /**
+   * The same pre-dial listen for VARA, on XARA's telemetry instead of a host
+   * socket.
+   *
+   * XARA reports busy as a LEVEL on every 100 ms status, so a channel that was
+   * already busy before the check began is held at once -- there is no attach
+   * race to patch around, as ardopcf needed vendor patch 0008 for. Nothing is
+   * sent to the modem: the command port is about to be Pat's, and holding it
+   * here would only create a handoff to get wrong.
+   *
+   * Same failure rule as the ARDOP check: no telemetry is "clear" (Pat's own
+   * busy refusal remains), and a modem that dies under the check is "abort".
+   */
+  private async runVaraChannelCheck(modem: XaraProcessManager): Promise<ChannelVerdict> {
+    const monitor = new ClearChannelMonitor({
+      onUpdate: (update) => this.opts.onChannelCheck?.({ ...update }),
+      ...(this.opts.channelClearWindowMs === undefined
+        ? {}
+        : { clearWindowMs: this.opts.channelClearWindowMs }),
+    });
+    this.channelMonitor = monitor;
+    let offStream: () => void = () => {};
+    let watchdog: ReturnType<typeof setInterval> | null = null;
+    try {
+      const unavailable = modem.telemetryUnavailable();
+      if (unavailable) {
+        this.opts.onLog?.(`The clear-channel check could not run (${unavailable}); calling anyway.`);
+        return "clear";
+      }
+
+      // The stream opens a moment after the command port XARA's start waited
+      // on. Wait for its first word before the window starts, so the check
+      // never counts down seconds it could not actually hear.
+      const waitMs = this.opts.varaTelemetryWaitMs ?? 5000;
+      let lastHeard = Date.now();
+      let resolveGiveUp: (verdict: ChannelVerdict) => void = () => {};
+      const giveUp = new Promise<ChannelVerdict>((resolve) => {
+        resolveGiveUp = resolve;
+      });
+      let heard = modem.latestStatus() !== null;
+      // Busy is forwarded only once wait() has opened the window. Fed earlier,
+      // a hold would be overwritten by wait()'s fresh countdown, and a channel
+      // busy from the start would be dialled into after ten seconds anyway.
+      let windowOpen = false;
+      let resolveFirst: () => void = () => {};
+      const first = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+        if (heard) resolve();
+      });
+      offStream = modem.subscribe({
+        onStatus: (status) => {
+          lastHeard = Date.now();
+          heard = true;
+          resolveFirst();
+          if (windowOpen) monitor.handleBusy(status.busy);
+        },
+        onUnavailable: (reason) => {
+          this.opts.onLog?.(`The clear-channel check lost the VARA modem's status (${reason}); calling anyway.`);
+          resolveGiveUp("clear");
+        },
+      });
+      watchdog = setInterval(() => {
+        if (!modem.isRunning()) {
+          // Settled as an abort, exactly as a dead ARDOP host socket is.
+          monitor.cancel();
+          resolveGiveUp("abort");
+        } else if (Date.now() - lastHeard > waitMs) {
+          this.opts.onLog?.("The VARA modem stopped reporting during the clear-channel check; calling anyway.");
+          resolveGiveUp("clear");
+        }
+      }, Math.min(1000, waitMs));
+
+      const started = await Promise.race([first.then(() => "heard" as const), giveUp]);
+      if (started !== "heard") return started;
+
+      // wait() first, THEN the current level: ClearChannelMonitor's window is
+      // started by wait(), and a hold fed before it would be overwritten.
+      const verdict = monitor.wait();
+      windowOpen = true;
+      const current = modem.latestStatus();
+      if (current) monitor.handleBusy(current.busy);
+      return await Promise.race([verdict, giveUp]);
+    } finally {
+      offStream();
+      if (watchdog) clearInterval(watchdog);
+      monitor.cancel();
+      this.channelMonitor = null;
+      this.opts.onChannelCheck?.({ phase: "done", secondsRemaining: null, promptOperator: false });
+    }
+  }
+
+  /**
    * Stops the transmitter now, and abandons whatever was in progress.
    *
    * ORDER MATTERS, and it is not the obvious one.
@@ -720,8 +829,9 @@ export class ArdopConnectionManager {
       // profiles mid-session, and Stop has to silence whatever is running.
       const ardop = this.opts.getModem();
       const varaModem = this.opts.getVaraModem?.() ?? null;
-      if (profile?.mode !== "vara-hf" || ardop?.isRunning()) await ardop?.resetModem();
-      if (profile?.mode === "vara-hf" || varaModem?.isRunning()) await varaModem?.resetModem();
+      const varaProfile = profile ? isVaraMode(profile.mode) : false;
+      if (!varaProfile || ardop?.isRunning()) await ardop?.resetModem();
+      if (varaProfile || varaModem?.isRunning()) await varaModem?.resetModem();
     } catch (err: unknown) {
       problems.push(`the modem could not be stopped (${message(err)})`);
     }

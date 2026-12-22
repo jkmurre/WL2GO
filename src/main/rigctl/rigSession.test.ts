@@ -11,7 +11,7 @@ function profile(over: Partial<RadioProfile> = {}): RadioProfile {
     name: "7300Mk2",
     mode: "ardop",
     ardop: { hostPort: 8515 },
-    vara: { bandwidth: 2300 },
+    vara: { bandwidth: 2300, fmWidth: "narrow" },
     hamlib: { model: 3094, device: "/dev/cu.usbmodem21101", baud: 19200, port: 4532 },
     txMode: "auto",
     ptt: { method: "rigctld", port: null, baud: 19200, keyHex: "", unkeyHex: "" },

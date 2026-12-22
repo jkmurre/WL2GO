@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useHybridNetwork } from "../../hooks/useHybridNetwork.ts";
 import { useStations } from "../../hooks/useStations.ts";
-import { MODE_LABELS, type RadioProfileMode } from "../../../shared/configSchema.ts";
+import { MODE_LABELS, type RadioProfileMode, type VaraFmWidth } from "../../../shared/configSchema.ts";
 import { isHybridStation, radioOnlyProblem } from "../../../shared/hybridNetwork.ts";
 import {
   describeBearing,
@@ -29,6 +29,8 @@ export interface StationBrowserProps {
   myCallsign: string;
   /** The active profile's modem; decides which gateways are listed. */
   mode?: RadioProfileMode;
+  /** VARA FM's width on the active profile, to warn about a gateway of the other width. */
+  fmWidth?: VaraFmWidth;
 }
 
 function shortDate(iso: string): string {
@@ -66,6 +68,7 @@ export function StationBrowser({
   onRadioOnlyChange,
   myCallsign,
   mode = "ardop",
+  fmWidth = "narrow",
 }: StationBrowserProps) {
   const stations = useStations(true, mode);
   const modeLabel = MODE_LABELS[mode];
@@ -175,6 +178,15 @@ export function StationBrowser({
         </div>
 
         {ssidProblem ? <div className="settings__error">{ssidProblem}</div> : null}
+        {/* Warned, never hidden: the mode string is the gateway's own claim and
+            can be stale, and the operator may know better. */}
+        {mode === "vara-fm" && chosen && chosen.fmWide !== null && chosen.fmWide !== (fmWidth === "wide") ? (
+          <div className="settings__notice">
+            {chosen.fmWide
+              ? `${chosen.callsign} runs VARA FM Wide, and this profile is set to Narrow, so the call will probably not link.`
+              : `${chosen.callsign} runs VARA FM Narrow, and this profile is set to Wide, so the call will probably not link.`}
+          </div>
+        ) : null}
         {radioOnlyNotes.length ? (
           <div className="settings__notice">
             {radioOnlyNotes.map((note) => (
